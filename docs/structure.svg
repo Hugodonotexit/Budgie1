@@ -63,12 +63,19 @@
 <line x1="299.0" y1="744" x2="299.0" y2="754" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
 <text x="434" y="778.0" font-size="11" font-weight="normal" font-style="normal" text-anchor="start" fill="#475569">reach: all *</text>
 <rect x="64" y="354" width="100" height="270" rx="8" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
-<text x="114.0" y="456.775" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">Gated</text>
-<text x="114.0" y="471.275" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">DeltaNet</text>
-<text x="114.0" y="485.775" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">32 heads</text>
-<text x="114.0" y="500.275" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">× 128 dims</text>
-<text x="114.0" y="514.775" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">learned decay</text>
-<text x="114.0" y="529.275" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">reset per doc</text>
+<text x="114.0" y="406.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">KDA</text>
+<text x="114.0" y="420.525" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">Kimi Delta</text>
+<text x="114.0" y="435.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">Attention</text>
+<text x="114.0" y="449.525" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">32 heads</text>
+<text x="114.0" y="464.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">× 128 dims</text>
+<text x="114.0" y="478.525" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">delta rule,</text>
+<text x="114.0" y="493.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">decay per</text>
+<text x="114.0" y="507.525" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">key channel:</text>
+<text x="114.0" y="522.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">head decay</text>
+<text x="114.0" y="536.525" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">+ low-rank</text>
+<text x="114.0" y="551.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">a_down/a_up</text>
+<text x="114.0" y="565.525" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">(rank 64)</text>
+<text x="114.0" y="580.025" font-size="11.5" font-weight="normal" font-style="normal" text-anchor="middle" fill="#0f172a">reset per doc</text>
 <path d="M114 298V354" fill="none" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#a)"/>
 <path d="M114 624V646H159" fill="none" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#a)"/>
 <circle cx="148" cy="646" r="11" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>

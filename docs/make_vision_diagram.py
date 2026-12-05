@@ -69,9 +69,15 @@ text(32, 34, f"Budgie image input: {n_layers}-layer vision tower, width {d}, one
 # ---------------------------------------------------------------- left: image -> tokens
 LX, LW, CX = 32, 470, 32 + 235
 y = 62
+def native(w, h):
+    """Tokens of a w x h px image kept at its own size (processing_budgie: each side rounded to whole tokens)."""
+    return max(1, round(h / unit)) * max(1, round(w / unit))
+
+
+examples = [f"{w} × {h} → {native(w, h):,}" for w, h in ((1920, 1080), (3840, 2160)) if native(w, h) <= V["max_image_tokens"]]
 box(LX, y, LW, 56, ["Image, any aspect ratio",
                     f"resized to whole {unit}-px tokens, {V['min_image_tokens']}–{V['max_image_tokens']:,} tokens in all",
-                    "(1920 × 1080 stays native: 34 × 60 = 2,040 tokens)"], PLAIN, 12)
+                    "stays native: " + ", ".join(examples) + " tokens"], PLAIN, 12)
 arrow(CX, y + 56, CX, y + 78)
 y += 78
 if T["stem"]:
@@ -169,14 +175,19 @@ text(RX + 20, ly + 84, f"Up to {T['dense_max_patches']:,} patches the global lay
 ry = 412
 rect(RX, ry, RW, left_bottom - ry, ("#fafafa", "#cbd5e1"), 12)
 text(RX + 14, ry + 24, "How the Budgie 1 tower is trained", 14, "bold", "start")
+# Budgie 1's schedule (VISION_PLAN.md / VISION_8192_PLAN.md and config.py in the training directory, not in this
+# repository): tower stages 1-3f, then text-model stages 9a, 9 (CPT), 10 (checkpoint average) and 11 (long context).
+# The per-length image budgets are config.MAX_IMAGE_TOKENS_BY_SEQ_LEN; the last one is the vision config's limit.
 steps = [
-    ("1–3  Alone, on the CPU: masked autoencoder", ["sees 25% of the patches, a small decoder rebuilds the rest",
-                                                 "128 px → 256 px → 512 px, square crops (70 / 20 / 10%)"]),
-    ("4a  Joins the text model: projector only", ["text model and tower frozen; captions and page text,",
-                                                 "images at most 1,024 tokens"]),
-    ("4b  Continued pretraining, everything trains", ["images 20% of tokens at 2k → 5% at 256k; budget",
-                                                     "1,024 tokens at 2k, 2,048 at 4k, 4,096 from 8k"]),
-    ("4c  Anneal and long context", ["6% high-quality image data; long agent runs at 256k"]),
+    ("1–3f  Alone: masked autoencoder", ["sees 25% of the patches, a small decoder rebuilds the rest;",
+                                         "128 → 256 → 512 px square crops, then whole images",
+                                         f"up to 1,024 / 2,048 / 4,096 tokens, then big ones up to {V['max_image_tokens']:,}"]),
+    ("9a  Joins the text model: projector only", ["text model and tower frozen; captions, page text and",
+                                                 "plain OCR, images at most 1,024 tokens"]),
+    ("9  Continued pretraining, everything trains", ["images 20% of tokens at 2k → 5% at 256k; budget 1,024",
+                                                    f"tokens at 2k, 2,048 at 4k, 4,096 at 8k, {V['max_image_tokens']:,} from 16k"]),
+    ("10–11  Checkpoint average, long context", ["no anneal: stage 10 averages the last CPT checkpoints;",
+                                                 "stage 11: agent runs (3% of tokens) at 128k–256k"]),
 ]
 sy = ry + 40
 for title, lines in steps:

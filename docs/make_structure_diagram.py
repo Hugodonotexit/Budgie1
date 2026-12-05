@@ -1,15 +1,29 @@
-"""Draws docs/structure.svg from config.json. Standard library only:  python docs/make_structure_diagram.py
+"""Draws docs/structure.svg from config.json. Standard library only:
+
+    python docs/make_structure_diagram.py                  # the branch rule config.json has (gated_delta)
+    python docs/make_structure_diagram.py --lin-rule kda   # what docs/structure.svg shows: the rule Budgie 1
+                                                           # trains with since 2026-12-05
 
 The picture has three parts: the whole stack (left), one decoder layer (right), and which earlier tokens
 the newest token attends to in each layer kind (bottom). Layer counts, windows, dilations and widths come
-from config.json, so re-run this after changing the defaults."""
+from config.json, so re-run this after changing the defaults. --lin-rule / --lin-gate-rank override the linear
+branch's rule (retention, gated_delta, kda) without touching config.json."""
 
+import argparse
 import json
 import pathlib
 from xml.sax.saxutils import escape
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 cfg = json.loads((ROOT / "config.json").read_text())
+_ap = argparse.ArgumentParser(description="Draw docs/structure.svg from config.json")
+_ap.add_argument("--lin-rule", choices=("retention", "gated_delta", "kda"), help="linear-branch rule to draw (default: config.json's)")
+_ap.add_argument("--lin-gate-rank", type=int, help="KDA's low-rank gate width (default: config.json's, else 64)")
+_args = _ap.parse_args()
+if _args.lin_rule:
+    cfg["lin_rule"] = _args.lin_rule
+if _args.lin_gate_rank:
+    cfg["lin_gate_rank"] = _args.lin_gate_rank
 
 _layers = [x for x in cfg["block_pattern"] if x != "SUM"]
 W, H = 1040, 1224 + (len(_layers) - 6) * 50 + (len(set(_layers)) - 5) * 34   # 1224 fitted 6 layers of 5 kinds
@@ -125,9 +139,15 @@ if branch_on:
     lh, lw = cfg["lin_heads"], cfg["lin_head_dim"]
     last_local = g_first - 1   # the branch sits beside every layer between the block start and the SUM
     branch_bottom = row_y[last_local] + RH // 2   # stops short of that layer so the output arrow has room to turn
-    gated = cfg.get("lin_rule", "retention") == "gated_delta"   # a config.json without lin_rule has the fixed-decay branch
-    rule = ["Gated", "DeltaNet"] if gated else ["Retention", "branch"]
-    box(BX + 8, row_y[1], 100, branch_bottom - row_y[1], rule + [f"{lh} heads", f"× {lw} dims", "learned decay" if gated else "fixed decay", "reset per doc"], BRANCH, 11.5)
+    lin_rule = cfg.get("lin_rule", "retention")   # a config.json without lin_rule has the fixed-decay branch
+    if lin_rule == "kda":     # Kimi Delta Attention: delta rule, decay per key channel (head decay + low-rank term)
+        lines = ["KDA", "Kimi Delta", "Attention", f"{lh} heads", f"× {lw} dims", "delta rule,", "decay per", "key channel:",
+                 "head decay", "+ low-rank", "a_down/a_up", f"(rank {cfg.get('lin_gate_rank', 64)})", "reset per doc"]
+    elif lin_rule == "gated_delta":
+        lines = ["Gated", "DeltaNet", f"{lh} heads", f"× {lw} dims", "learned decay", "reset per doc"]
+    else:
+        lines = ["Retention", "branch", f"{lh} heads", f"× {lw} dims", "fixed decay", "reset per doc"]
+    box(BX + 8, row_y[1], 100, branch_bottom - row_y[1], lines, BRANCH, 11.5)
     path(f"M{BX+58} {BY+30}V{row_y[1]}", BRANCH[1])
     path(f"M{BX+58} {branch_bottom}V{row_y[g_first]-8}H{LX-13}", BRANCH[1])
     plus(LX - 24, row_y[g_first] - 8)

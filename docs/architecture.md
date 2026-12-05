@@ -6,7 +6,8 @@ All numbers are the defaults of `BudgieConfig()` unless stated. Everything is co
 ![Budgie structure](structure.svg)
 
 The diagram is generated from `config.json` by `docs/make_structure_diagram.py` (standard library only); re-run it
-after changing the defaults. It shows the default Gated DeltaNet branch; a KDA branch differs only in its decay.
+after changing the defaults. `docs/structure.svg` is drawn with `--lin-rule kda`, the branch rule Budgie 1 trains with
+since 2026-12-05; without the flag the script draws the rule in `config.json` (Gated DeltaNet).
 
 ## Layout of the stack
 
@@ -286,8 +287,7 @@ Off unless `vision_config` is set (`BudgieForCausalLM.add_vision()` sets it on a
 `processing_budgie.py`). Sizing follows Qwen3-VL / Qwen3.5: native aspect ratio and resolution, 32 × 32 px per token.
 The tower is Budgie's own and is trained from scratch: Budgie 1 pretrains it alone as a masked autoencoder, then
 with the language model (the README's [Images](../README.md#images) section). `docs/vision.svg`, drawn from
-`DEFAULT_VISION_CONFIG` by `docs/make_vision_diagram.py`, shows the path from pixels to tokens (it was drawn when
-`max_image_tokens` was 4,096 and still shows that limit).
+`DEFAULT_VISION_CONFIG` by `docs/make_vision_diagram.py`, shows the path from pixels to tokens.
 
 ![Budgie image input](vision.svg)
 

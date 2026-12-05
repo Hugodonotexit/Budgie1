@@ -253,7 +253,7 @@ pretrained encoder would before it is useful.
 ## Tests
 
 ```bash
-pytest tests                # CPU only, about 5 minutes
+pytest tests                # CPU only, about 2 minutes (1:45 measured on an 88-thread CPU, 2026-12-05)
 ```
 
 They cover shapes and log-probabilities, causality, cached decoding against a full forward pass, `generate`,
@@ -271,9 +271,14 @@ outputs and gradients of each document alone, also in long-context mode). `tests
 CUDA-graph decode path against the eager one and is skipped when there is no GPU. Tests that need a GPU or an optional
 package are skipped without them.
 
-The KDA rule and the hand-written branch backward paths (`kda_manual.py`, `gated_delta_manual.py`, `state_scan.py`)
-have no tests in this repository yet; they were checked against fp64 references (the Gated DeltaNet one also with
-`gradcheck`) in a separate development directory (see [docs/architecture.md](docs/architecture.md#computing-the-branch)).
+The KDA branch has `tests/test_kda.py`: the chunked recurrence against its token-by-token fp64 reference (outputs,
+state and gradients, with documents starting inside chunks and a carried state), equal channels giving exactly Gated
+DeltaNet, the `KDA_LAM_MAX` cap, a Gated DeltaNet model converted to KDA with `a_up = 0` giving the same logits, the
+decays the model computes from a random `a_up`, cached decoding and the `lin_gate_rank` config round trip.
+`tests/test_branch_manual.py` checks the hand-written backward paths (`gated_delta_manual.py`, `kda_manual.py`) against
+autograd and the fp64 references, including `torch.autograd.gradcheck` of both `autograd.Function`s, on the CPU.
+`tests/test_state_scan.py` checks the Triton state scan (`state_scan.py`) against a plain loop and needs a CUDA GPU.
+The fused CUDA kernels are not in this repository and are not tested here.
 
 ## Repository layout
 
@@ -298,7 +303,7 @@ have no tests in this repository yet; they were checked against fp64 references 
 | `tokenizer/` | tokenizer and chat template |
 | `config.json`, `generation_config.json` | default architecture and generation settings |
 | `tests/` | pytest suite |
-| `docs/` | architecture and tokenizer notes, the structure diagram (`structure.svg`, drawn from `config.json` by `make_structure_diagram.py`) and the image-input diagram (`vision.svg`, drawn from `DEFAULT_VISION_CONFIG` by `make_vision_diagram.py`) |
+| `docs/` | architecture and tokenizer notes, the structure diagram (`structure.svg`, drawn from `config.json` by `make_structure_diagram.py --lin-rule kda`, so its branch is KDA) and the image-input diagram (`vision.svg`, drawn from `DEFAULT_VISION_CONFIG` by `make_vision_diagram.py`) |
 
 ## Licence
 
