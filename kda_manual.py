@@ -154,13 +154,15 @@ PATHS = {}    # which path each call took (counted when traced under torch.compi
 
 def _fused():
     """gdn_v100/kda/fused/fused.py (FusedKDAChunks, build/kda_fused.so), loaded by path: next to the live package
-    (hsa-transformers/budgie -> gdn_v100/kda/fused) or to the development copy (gdn_v100/kda/budgie -> ../fused)."""
+    (hsa-transformers/budgie -> gdn_v100/kda/fused), to the development copy (gdn_v100/kda/budgie -> ../fused), else
+    the repo's own fused/kda."""
     global _fused_mod
     if _fused_mod is None:
         import importlib.util
         import os
         here = os.path.dirname(os.path.abspath(__file__))
-        for path in (os.path.join(here, "..", "gdn_v100", "kda", "fused", "fused.py"), os.path.join(here, "..", "fused", "fused.py")):
+        for path in (os.path.join(here, "..", "gdn_v100", "kda", "fused", "fused.py"), os.path.join(here, "..", "fused", "fused.py"),
+                     os.path.join(here, "fused", "kda", "fused.py")):     # last: the repo's own copy (fused/kda)
             if os.path.exists(path):
                 break
         spec = importlib.util.spec_from_file_location("budgie_kda_fused", path)

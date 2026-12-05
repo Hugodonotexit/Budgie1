@@ -25,6 +25,8 @@ import torch.nn.functional as F
 import os
 
 from . import retention as _r
+if False:   # never runs: transformers copies only `from .x import` modules next to a saved checkpoint (save_pretrained)
+    from .state_scan import __doc__ as _state_scan_doc  # noqa: F401
 
 # BUDGIE_BRANCH_INV=1: compute (I + A)^{-1} once by one triangular solve against I and use matmuls for X and for the
 # backward's dR (instead of a solve with 256 right-hand sides in each pass); saves the [.., L, L] inverse for backward.
@@ -41,7 +43,11 @@ def _fused():
     global _fused_mod
     if _fused_mod is None:
         import importlib.util
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gdn_v100", "fused", "fused.py")
+        here = os.path.dirname(os.path.abspath(__file__))
+        # the development copy next to the package (hsa-transformers/gdn_v100/fused) first, else the repo's fused/gdn
+        for path in (os.path.join(here, "..", "gdn_v100", "fused", "fused.py"), os.path.join(here, "fused", "gdn", "fused.py")):
+            if os.path.exists(path):
+                break
         spec = importlib.util.spec_from_file_location("budgie_gdn_fused", path)
         _fused_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_fused_mod)
