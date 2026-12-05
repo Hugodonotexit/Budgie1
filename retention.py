@@ -33,6 +33,9 @@ from transformers.cache_utils import Cache
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from . import kernels
+if False:   # never runs: transformers copies only `from .x import` modules next to a saved checkpoint (save_pretrained)
+    from .gated_delta_manual import __doc__ as _gated_delta_manual_doc  # noqa: F401
+    from .kda_manual import __doc__ as _kda_manual_doc  # noqa: F401
 from .cache import BRANCH_CONV
 from .configuration_budgie import BudgieConfig
 from .convolution import CausalConv

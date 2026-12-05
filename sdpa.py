@@ -4,6 +4,8 @@ import torch
 import torch.nn.functional as F
 
 from . import sink_fused
+if False:   # never runs: transformers copies only `from .x import` modules next to a saved checkpoint (save_pretrained)
+    from .sink_fused import __doc__ as _sink_fused_doc  # noqa: F401
 from .kernels import FLAGS, attention_backward, attention_forward, flash_backward, flash_forward, flash_supported
 
 SINK_PAD = 8  # extra head-dim columns for the sink; 8 keeps the memory-efficient kernel's alignment
