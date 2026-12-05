@@ -241,7 +241,7 @@ All paths give the same results up to rounding; which one runs is chosen per cal
 | chunked PyTorch | all | default | `gated_delta_chunked` / `kda_chunked` / `retention_chunked`, differentiated by autograd |
 | fla | Gated DeltaNet | `gated_delta` kernel on ([README](../README.md#optional-fused-kernels)), no cache, no padding | flash-linear-attention's `chunk_gated_delta_rule`, every document one variable-length sequence (`gated_delta_fla`) |
 | manual | Gated DeltaNet, KDA | `BUDGIE_BRANCH_MANUAL=1`, CUDA, no cache, no padding | `gated_delta_manual.py` / `kda_manual.py`: the chunks as one `autograd.Function` with a hand-written backward; takes precedence over fla |
-| fused | Gated DeltaNet, KDA | manual, plus `BUDGIE_BRANCH_FUSED=1` | fused CUDA kernels that are **not in this repository** |
+| fused | Gated DeltaNet, KDA | manual, plus `BUDGIE_BRANCH_FUSED=1` | fused CUDA kernels (`fused/gdn`, `fused/kda`), built on first use |
 
 The **manual** path keeps only the raw q, k, v projections (fp16 in training), λ, β, the document positions,
 `X = [Uv | W]` and the state entering each chunk; the L2 normalisation of q and k happens inside, and the backward
@@ -249,10 +249,12 @@ recomputes the state-independent chunk terms and applies the derivation written 
 of autograd walking the ~40 recorded ops of the chunked form. Only the state recurrences, `S ← M S + N` forward and
 `dS ← Mᵀ dS + Q_effᵀ dO` backward, run chunk after chunk. For KDA the λ cap is applied outside the `Function`.
 
-The **fused** kernels are loaded by path at first use: `../gdn_v100/fused/fused.py` (Gated DeltaNet) and
-`../gdn_v100/kda/fused/fused.py` (KDA), relative to the package directory, each loading its own compiled library from there. They are
-optional and off by default; with `BUDGIE_BRANCH_FUSED` unset nothing is loaded. With it set, the files must be there
-(loading fails otherwise), and each call they do not cover (the remainder chunk, chunks other than 128 tokens, heads
+The **fused** kernels live in [`fused/`](../fused/README.md): `fused/gdn` (Gated DeltaNet) and `fused/kda` (KDA), each a
+CUDA source, a `fused.py` with the `autograd.Function` around it, and fp64 tests. They are loaded by path at first use
+(a development copy at `../gdn_v100/fused` or `../gdn_v100/kda/fused` next to the package directory takes precedence),
+and the first load compiles the library with `torch.utils.cpp_extension` if it is missing (nvcc needed, a few minutes).
+They are optional and off by default; with `BUDGIE_BRANCH_FUSED` unset nothing is loaded or built. With it set, the
+library must build or load, and each call they do not cover (the remainder chunk, chunks other than 128 tokens, heads
 other than 128 dims, non-fp16 inputs, unaligned views, the CPU) falls back to the manual path. For KDA there is also a
 fused gate: the kernel takes the gate's parts (`kda_manual.KDAGate`) and computes λ itself.
 

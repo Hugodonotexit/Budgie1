@@ -278,7 +278,8 @@ decays the model computes from a random `a_up`, cached decoding and the `lin_gat
 `tests/test_branch_manual.py` checks the hand-written backward paths (`gated_delta_manual.py`, `kda_manual.py`) against
 autograd and the fp64 references, including `torch.autograd.gradcheck` of both `autograd.Function`s, on the CPU.
 `tests/test_state_scan.py` checks the Triton state scan (`state_scan.py`) against a plain loop and needs a CUDA GPU.
-The fused CUDA kernels are not in this repository and are not tested here.
+The fused CUDA kernels ([`fused/`](fused/README.md)) need a GPU and have their own scripts, outside pytest: `fused/kda/test_fused.py` and
+`fused/gdn/test_bwd.py` / `test_fwd.py` compare them with fp64 references.
 
 ## Repository layout
 
@@ -292,6 +293,7 @@ The fused CUDA kernels are not in this repository and are not tested here.
 | `retention.py` | the linear branch: Gated DeltaNet, KDA and fixed-decay retention (references, chunked forms, the fla glue) |
 | `gated_delta_manual.py`, `kda_manual.py` | the branch's chunks as one `autograd.Function` with a hand-written backward (`BUDGIE_BRANCH_MANUAL=1`) |
 | `state_scan.py` | Triton kernel for the chunk-to-chunk state recurrence (`BUDGIE_BRANCH_SCAN=triton`) |
+| `fused/gdn`, `fused/kda` | the branch's fused CUDA chunk kernels for Gated DeltaNet and KDA (`BUDGIE_BRANCH_FUSED=1`), built on first use, with their fp64 tests ([fused/README.md](fused/README.md)) |
 | `kernels.py`, `sink_fused.py` | optional fused kernels (Liger, xformers, FlashAttention, fla, FlexAttention) and their self-checks; the attention sink's rescaling in Triton |
 | `chunked.py`, `offload.py` | long-context training: layer halves computed in token chunks, checkpoints in pinned host memory |
 | `vision.py`, `processing_budgie.py` | image input: the vision transformer (BudgieViT), pixel shuffle, projector; `BudgieProcessor` |
