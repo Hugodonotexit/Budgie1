@@ -4,6 +4,9 @@ term just before the block's global layer. Two state updates (config.lin_rule):
 "gated_delta" (default for new models): Gated DeltaNet, see gated_delta_reference below; per-token decay and
 write strength, and the delta rule replaces the value stored at a key instead of adding to it.
 
+"kda" (Kimi Delta Attention): Gated DeltaNet with the decay per key channel instead of per head, see
+kda_reference below; the state's rows (keys) forget at their own rates.
+
 "retention" (configs written before lin_rule): fixed-decay RetNet-style retention.
 Per head, with decay lambda = ln2 / half_life and gamma = exp(-lambda) (fixed, not learned):
 
@@ -18,6 +21,8 @@ thing `chunk` tokens at a time with every exponent <= 0.
 
 import functools
 import math
+import os
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +32,7 @@ from torch.func import functional_call
 from transformers.cache_utils import Cache
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from . import kernels
 from .cache import BRANCH_CONV
 from .configuration_budgie import BudgieConfig
 from .convolution import CausalConv
@@ -163,6 +169,26 @@ def gated_delta_reference(q, k, v, lam, beta, doc_pos, S_init=None):
     return torch.stack(out, 1), S
 
 
+# The chunked Gated DeltaNet's matmuls in a lower precision (2026-11-29, for the V100: fla's kernel is slow on sm_70, so
+# the branch runs this PyTorch path, whose fp32 matmuls miss the tensor cores). BUDGIE_BRANCH_MM=fp16: the six chunk
+# products and Q_eff @ S_prev take fp16 operands (fp32 accumulation in cuBLAS, result back to fp32); the decays, masks,
+# the triangular solve and the state recurrence S = M S + N stay fp32. That is about the precision fla gets on the PC,
+# where Triton runs these fp32 dots as TF32 (10-bit mantissa, as fp16). Unset: everything in the input dtype, as before.
+# BUDGIE_BRANCH_COMPILE=1: the chunk terms (element-wise work on [.., L, L] tensors) through torch.compile.
+CHUNK_MM_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(os.environ.get("BUDGIE_BRANCH_MM", ""))
+CHUNK_COMPILE = os.environ.get("BUDGIE_BRANCH_COMPILE", "0") == "1"
+# BUDGIE_BRANCH_MANUAL=1 (2026-12-04, gdn_v100 project): the chunks as one autograd.Function with a hand-written
+# backward (gated_delta_manual.py; gradcheck + fp64 reference exact). Off by default.
+CHUNK_MANUAL = os.environ.get("BUDGIE_BRANCH_MANUAL", "0") == "1"
+
+
+def _mm(a, b):
+    """a @ b, in CHUNK_MM_DTYPE when set (and the inputs are on a GPU), returned in a's dtype."""
+    if CHUNK_MM_DTYPE is None or not a.is_cuda:
+        return a @ b
+    return (a.to(CHUNK_MM_DTYPE) @ b.to(CHUNK_MM_DTYPE)).to(a.dtype)
+
+
 def _gated_delta_chunk_terms(q, k, v, dp, lam, beta):
     """Everything about a batch of chunks that does not depend on the state carried into it. q, k [B, n, L, H, dk],
     v [B, n, L, H, dv], dp [B, n, L], lam and beta [B, n, L, H]. With c_i the within-chunk cumulative log decay
@@ -183,34 +209,50 @@ def _gated_delta_chunk_terms(q, k, v, dp, lam, beta):
     r = (c[..., :, None] - c[..., None, :]).masked_fill(~same[:, :, None], float("-inf")).exp()   # [B, n, H, L, L]
     qT, kT, vT = q.transpose(2, 3), k.transpose(2, 3), v.transpose(2, 3)                  # [B, n, H, L, d]
     bT = beta.transpose(2, 3)                                                             # [B, n, H, L]
-    A = (bT[..., :, None] * r * (kT @ kT.transpose(-1, -2))).tril(-1)                     # strictly below the diagonal
-    P = r * (qT @ kT.transpose(-1, -2))
+    A = (bT[..., :, None] * r * _mm(kT, kT.transpose(-1, -2))).tril(-1)                  # strictly below the diagonal
+    P = r * _mm(qT, kT.transpose(-1, -2))
     cont = (dp > (i + 1))[:, :, None]                                                     # [B, n, 1, L]: in the carried document
     gam = c.exp() * cont                                                                  # [B, n, H, L]
     eye = torch.eye(L, device=dev, dtype=dt)
     rhs = torch.cat([bT[..., None] * vT, (bT * gam)[..., None] * kT], -1)
     X = torch.linalg.solve_triangular(A + eye, rhs, upper=False, unitriangular=True)
     Uv, W = X.split([vT.shape[-1], kT.shape[-1]], -1)
-    O_intra = P @ Uv
-    Q_eff = gam[..., None] * qT - P @ W
+    O_intra = _mm(P, Uv)
+    Q_eff = gam[..., None] * qT - _mm(P, W)
     in_last = ((L - 1 - i) < dp[..., L - 1:L])[:, :, None]                                # [B, n, 1, L]: in the chunk's last document
     Kt = ((c[..., L - 1:] - c).exp() * in_last)[..., None] * kT                           # [B, n, H, L, dk]
     a = (c[..., L - 1].exp() * cont[..., L - 1])[..., None, None]                         # [B, n, H, 1, 1]
-    M = a * torch.eye(kT.shape[-1], device=dev, dtype=dt) - Kt.transpose(-1, -2) @ W
-    N = Kt.transpose(-1, -2) @ Uv
+    M = a * torch.eye(kT.shape[-1], device=dev, dtype=dt) - _mm(Kt.transpose(-1, -2), W)
+    N = _mm(Kt.transpose(-1, -2), Uv)
     return O_intra, Q_eff, M, N
+
+
+@functools.cache
+def _compiled_chunk_terms():
+    return torch.compile(_gated_delta_chunk_terms, dynamic=False)
 
 
 def _gated_delta_run_chunks(q, k, v, dp, lam, beta, S):
     """Chunk terms for all n chunks at once, then the only sequential part, S_c = M_c S_{c-1} + N_c.
     Returns (o [B, n*L, H, dv], S after the last chunk)."""
-    O_intra, Q_eff, M, N = _gated_delta_chunk_terms(q, k, v, dp, lam, beta)
+    if CHUNK_MANUAL:
+        from . import gated_delta_manual
+        return gated_delta_manual.run_chunks(q, k, v, dp, lam, beta, S)
+    terms = _compiled_chunk_terms() if CHUNK_COMPILE and q.is_cuda else _gated_delta_chunk_terms
+    return _scan_terms(*terms(q, k, v, dp, lam, beta), S)
+
+
+def _scan_terms(O_intra, Q_eff, M, N, S):
+    """The only sequential part, S_c = M_c S_{c-1} + N_c, then the outputs. Returns (o [B, n*L, H, dv], last S)."""
     prev = []
-    for c in range(M.shape[1]):
+    # unbind, not M[:, c] / N[:, c] (2026-12-04): each indexing's backward is a full-size zero tensor with one slice filled,
+    # summed over the chunks (fp32 fill + add ~20 of 54 ms of a stage-4 branch fwd+bwd on the V100); unbind's backward is
+    # one stack. Same values and gradients.
+    for Mc, Nc in zip(M.unbind(1), N.unbind(1)):
         prev.append(S)
-        S = torch.baddbmm(N[:, c].flatten(0, 1), M[:, c].flatten(0, 1), S.flatten(0, 1)).view_as(S)
+        S = torch.baddbmm(Nc.flatten(0, 1), Mc.flatten(0, 1), S.flatten(0, 1)).view_as(S)
     prev = torch.stack(prev, 1)                                                           # state entering each chunk, [B, n, H, dk, dv]
-    O = O_intra + Q_eff @ prev                                                            # [B, n, H, L, dv]
+    O = O_intra + _mm(Q_eff, prev)                                                        # [B, n, H, L, dv]
     return O.transpose(2, 3).flatten(1, 2), S
 
 
@@ -233,6 +275,137 @@ def gated_delta_chunked(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64):
                                            lam[:, lo:hi].reshape(B, n, L, H), beta[:, lo:hi].reshape(B, n, L, H), S)
             outs.append(o)
     return torch.cat(outs, 1), S
+
+
+# ---------------------------------------------------------------------------
+# Kimi Delta Attention (lin_rule = "kda", 2026-12-05)
+# ---------------------------------------------------------------------------
+#
+# Gated DeltaNet with a diagonal decay: per token, head AND key channel, alpha_t = exp(-lam_t), lam_t [dk]:
+#
+#     S_t = Diag(alpha_t) S_{t-1} + beta_t k_t (v_t - k_t^T Diag(alpha_t) S_{t-1})^T,    o_t = q_t^T S_t
+#
+# Row c of S (key channel c) forgets at its own rate. With every channel of a head at the same lam this is exactly
+# gated_delta_reference. The chunked form is _gated_delta_chunk_terms' with the scalar decays turned into diagonals;
+# the one new piece is the pairwise decay e^{g_i - g_j} (g = within-chunk cumulative log decay, per channel) inside
+# q_i . k_j and k_i . k_j, which no longer factors out of the dot product. It is folded into the operands instead,
+# relative to the chunk's middle token m: (q_i e^{g_i - g_m}) . (k_j e^{g_m - g_j}). Each factor can exceed 1 but
+# their product is the true decay (<= 1 for j <= i); with lam capped at KDA_LAM_MAX per token, no factor passes
+# e^{KDA_LAM_MAX * chunk / 2} = e^80 at chunk 128, inside fp32 (e^88), so those two products run in fp32 (at least);
+# entries with j > i are masked. Measured on the stage-4 Gated DeltaNet at step 13,250 (gdn_v100/kda/probe_lam.py, 6
+# held-out windows): per-token lam up to 0.30 (p99.99 0.27, block 0), at most 13.2 summed over 64 tokens, i.e. factors
+# up to e^13 (fp16 would overflow) and a cap 4x above the largest decay seen, so the conversion is exact.
+KDA_LAM_MAX = 1.25
+
+
+def kda_reference(q, k, v, lam, beta, doc_pos, S_init=None):
+    """Token-by-token fp64 oracle. q, k: [B, T, H, dk]; v: [B, T, H, dv]; lam: [B, T, H, dk]; beta: [B, T, H];
+    doc_pos: [B, T]. Returns (o [B, T, H, dv], S [B, H, dk, dv]). S is zeroed at every token with doc_pos == 1."""
+    q, k, v, lam, beta = (t.double() for t in (q, k, v, lam, beta))
+    B, T, H, dk = q.shape
+    S = torch.zeros(B, H, dk, v.shape[-1], dtype=torch.float64, device=q.device) if S_init is None else S_init.double().clone()
+    out = []
+    for t in range(T):
+        S = torch.where((doc_pos[:, t] == 1)[:, None, None, None], torch.zeros_like(S), S)
+        S = torch.exp(-lam[:, t])[..., None] * S                                         # row c by its own decay
+        kt = k[:, t]
+        err = v[:, t] - torch.einsum("bhk,bhkv->bhv", kt, S)
+        S = S + beta[:, t][..., None, None] * kt[..., :, None] * err[..., None, :]
+        out.append(torch.einsum("bhk,bhkv->bhv", q[:, t], S))
+    return torch.stack(out, 1), S
+
+
+def _kda_chunk_terms(q, k, v, dp, lam, beta):
+    """_gated_delta_chunk_terms with a per-channel decay: q, k [B, n, L, H, dk], v [B, n, L, H, dv], dp [B, n, L],
+    lam [B, n, L, H, dk], beta [B, n, L, H]. Same results (O_intra, Q_eff, M, N), with Gamma_i = Diag(e^{g_i}):
+        u_i = beta_i (v_i - k_i^T Gamma_i S_prev - sum_{j<i} (k_i^T Gamma_i Gamma_j^-1 k_j) u_j)
+        o_i = q_i^T Gamma_i S_prev + sum_{j<=i} (q_i^T Gamma_i Gamma_j^-1 k_j) u_j
+        S_next = Gamma_L S_prev + sum_j Gamma_L Gamma_j^-1 k_j u_j^T    (each only within the carried / last document)."""
+    L, dev, dt = q.shape[2], q.device, q.dtype
+    i = torch.arange(L, device=dev)
+    lag = i[:, None] - i[None, :]
+    same = ((lag >= 0) & (lag < dp[..., :, None]))[:, :, None]                          # [B, n, 1, L, L]
+    g = (-lam).cumsum(2).transpose(2, 3)                                                  # [B, n, H, L, dk], <= 0, falling
+    qT, kT, vT = q.transpose(2, 3), k.transpose(2, 3), v.transpose(2, 3)                  # [B, n, H, L, d]
+    bT = beta.transpose(2, 3)                                                             # [B, n, H, L]
+    gm = g[..., L // 2:L // 2 + 1, :]                                                     # the middle token's, [B, n, H, 1, dk]
+    hi = torch.promote_types(dt, torch.float32)                                           # fp32 at least: factors up to e^80
+    up, down = (g - gm).to(hi).exp(), (gm - g).to(hi).exp()
+    kj = (kT.to(hi) * down).transpose(-1, -2)                                             # k_j e^{g_m - g_j}, as [.., dk, L]
+    zero = torch.zeros((), device=dev, dtype=dt)
+    KK = ((kT.to(hi) * up) @ kj).to(dt)                                                   # k_i^T Gamma_i Gamma_j^-1 k_j
+    QK = ((qT.to(hi) * up) @ kj).to(dt)
+    A = torch.where(same & (lag > 0), bT[..., :, None] * KK, zero)                        # strictly below the diagonal
+    P = torch.where(same, QK, zero)
+    cont = (dp > (i + 1))[:, :, None, :, None]                                            # [B, n, 1, L, 1]: in the carried document
+    gam = g.exp() * cont                                                                  # [B, n, H, L, dk]
+    eye = torch.eye(L, device=dev, dtype=dt)
+    rhs = torch.cat([bT[..., None] * vT, bT[..., None] * gam * kT], -1)
+    X = torch.linalg.solve_triangular(A + eye, rhs, upper=False, unitriangular=True)
+    Uv, W = X.split([vT.shape[-1], kT.shape[-1]], -1)
+    O_intra = _mm(P, Uv)
+    Q_eff = gam * qT - _mm(P, W)
+    in_last = ((L - 1 - i) < dp[..., L - 1:L])[:, :, None, :, None]                       # [B, n, 1, L, 1]: in the chunk's last document
+    Kt = ((g[..., L - 1:, :] - g).exp() * in_last) * kT                                   # [B, n, H, L, dk]
+    a = g[..., L - 1, :].exp() * cont[..., L - 1, :]                                      # [B, n, H, dk]
+    M = torch.diag_embed(a) - _mm(Kt.transpose(-1, -2), W)
+    N = _mm(Kt.transpose(-1, -2), Uv)
+    return O_intra, Q_eff, M, N
+
+
+@functools.cache
+def _compiled_kda_terms():
+    return torch.compile(_kda_chunk_terms, dynamic=False)
+
+
+def kda_chunked(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64):
+    """The KDA recurrence `chunk` tokens at a time; same arguments and results as kda_reference (the `T % chunk`
+    tokens left over form one shorter chunk). lam is capped at KDA_LAM_MAX per token (see above)."""
+    B, T, H, dk = q.shape
+    dv, dt = v.shape[-1], q.dtype
+    lam, beta = lam.to(dt).clamp(max=KDA_LAM_MAX), beta.to(dt)
+    S = torch.zeros(B, H, dk, dv, dtype=dt, device=q.device) if S_init is None else S_init.to(dt)
+    terms_fn = _compiled_kda_terms() if CHUNK_COMPILE and q.is_cuda else _kda_chunk_terms
+    full = T // chunk * chunk
+    outs = []
+    for lo, hi, L in ((0, full, chunk), (full, T, T - full)):
+        if hi > lo:
+            n = (hi - lo) // L
+            terms = terms_fn(q[:, lo:hi].reshape(B, n, L, H, dk), k[:, lo:hi].reshape(B, n, L, H, dk),
+                             v[:, lo:hi].reshape(B, n, L, H, dv), doc_pos[:, lo:hi].reshape(B, n, L),
+                             lam[:, lo:hi].reshape(B, n, L, H, dk), beta[:, lo:hi].reshape(B, n, L, H))
+            o, S = _scan_terms(*terms, S)
+            outs.append(o)
+    return torch.cat(outs, 1), S
+
+
+def gated_delta_fla(q, k, v, lam, beta, doc_pos, S_init=None, backend=None):
+    """gated_delta_chunked through flash-linear-attention's chunk_gated_delta_rule (kernels.py, "gated_delta"): same
+    arguments and results up to rounding. No padding (every doc_pos >= 1). The rows are laid end to end and every
+    document is one variable-length sequence (cu_seqlens), so a document start resets the state exactly; fla takes
+    the decay as a natural log (g = -lam) and is told not to scale q (scale 1). `backend` replaces fla's function
+    (tests). One small device-to-host copy per call, for the document starts."""
+    backend = backend or kernels.fla_chunk_gated_delta_rule
+    B, T, H, dk = q.shape
+    dv = v.shape[-1]
+    starts = doc_pos == 1
+    starts[:, 0] = True                                                                  # every row starts a sequence
+    cu_cpu = torch.cat([starts.flatten().cpu().nonzero().squeeze(1), torch.tensor([B * T])])
+    cu = cu_cpu.to(q.device, non_blocking=True)
+    N = cu_cpu.numel() - 1
+    first = torch.searchsorted(cu_cpu[:-1], torch.arange(B) * T)                         # each row's first sequence
+    last = torch.cat([first[1:], torch.tensor([N])]) - 1                                 # ... and its last
+    h0 = None
+    if S_init is not None:                                                               # into each row's first sequence,
+        keep = (doc_pos[:, 0] != 1).to(S_init.dtype)[:, None, None, None]                # unless the row starts a document
+        h0 = S_init.new_zeros(N, H, dk, dv).index_copy(0, first.to(q.device), S_init * keep)
+    flat = lambda t: t.reshape(1, B * T, *t.shape[2:])
+    o, S_all = backend(flat(q), flat(k), flat(v), flat(-lam), flat(beta), scale=1.0, initial_state=h0,
+                       output_final_state=True, cu_seqlens=cu, cu_seqlens_cpu=cu_cpu)
+    # index_select, not S_all[last]: same values and gradients, but advanced indexing's backward is a sorted index_put
+    # with accumulation (indexing_backward_kernel, ~0.3 s per call on the V100 at [sequences, 32, 128, 128] fp32);
+    # index_select's is a plain index_add (`last` has no repeats)
+    return o.reshape(B, T, H, dv), S_all[last.to(q.device)]
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +461,33 @@ class _ToDevice(torch.autograd.Function):
         return _hop(grad, ctx.src, ctx.host_wait_back), None, None
 
 
+# forward_on's weights on the branch GPU, cached for a whole optimizer step (2026-11-29): copied there once per step as
+# leaves whose gradients accumulate there over the micro-batches, and added to the parameters' .grad by
+# flush_remote_grads() once per step (train.py, before the all-reduce), instead of a differentiable copy of every
+# weight there and of its gradient back on every micro-batch. BUDGIE_BRANCH_WEIGHT_CACHE=0: the per-call copies.
+BRANCH_WEIGHT_CACHE = os.environ.get("BUDGIE_BRANCH_WEIGHT_CACHE", "1") == "1"
+_REMOTE_GEN = [0]
+_CACHED_BRANCHES = weakref.WeakSet()
+
+
+def flush_remote_grads():
+    """Adds the cached remote weights' gradients to their parameters' .grad and marks the copies stale (the optimizer
+    step is about to change the weights). Once per optimizer step, after the last backward."""
+    for branch in list(_CACHED_BRANCHES):
+        params = dict(branch.named_parameters())
+        for name, (w, _) in branch._remote_weights.items():
+            if w.grad is None:
+                continue
+            p = params[name]
+            g = _hop(w.grad, p.device).to(p.dtype)
+            if p.grad is None:
+                p.grad = g
+            else:
+                p.grad.add_(g)
+            w.grad = None
+    _REMOTE_GEN[0] += 1
+
+
 def to_device(x, device, host_wait_back=False):
     """Differentiable copy of x to another GPU with one-way ordering (see _hop). host_wait_back: its
     gradient's copy back waits on the host (for copies onto the branch GPU; see _hop)."""
@@ -320,6 +520,28 @@ def branch_half_lives(config: BudgieConfig, block: int):
     return out
 
 
+@torch.compiler.disable
+def _recurrence(q, k, v, lam, beta, doc_pos, S_init, chunk, fla_ok, raw=False):
+    """The branch's recurrence, kept out of torch.compile (a compiled branch, train.py COMPILE_BRANCH, becomes two
+    graphs around it): fla's kernel reads the document starts back to the host and is its own Triton autograd
+    function, and the PyTorch chunked fallbacks run as before. `beta` None: plain retention (lam is lam_h)."""
+    if raw:                                                                              # q, k, v not yet normalized
+        if isinstance(lam, tuple) or lam.dim() == q.dim():                               # KDA (2026-12-05; gate parts)
+            from . import kda_manual
+            if isinstance(lam, tuple):
+                lam = kda_manual.KDAGate(*lam)
+            return kda_manual.kda_chunked_manual(q, k, v, lam, beta, doc_pos, S_init, chunk, 1e-6)
+        from . import gated_delta_manual
+        return gated_delta_manual.gated_delta_chunked_raw(q, k, v, lam, beta, doc_pos, S_init, chunk, 1e-6)
+    if beta is None:
+        return retention_chunked(q, k, v, lam, doc_pos, S_init, chunk)
+    if lam.dim() == q.dim():                                                             # per channel: KDA (no fla, no fused path)
+        return kda_chunked(q, k, v, lam, beta, doc_pos, S_init, chunk)
+    if fla_ok and kernels.use("gated_delta", q):
+        return gated_delta_fla(q, k, v, lam, beta, doc_pos, S_init)
+    return gated_delta_chunked(q, k, v, lam, beta, doc_pos, S_init, chunk)
+
+
 class RetentionBranch(GradientCheckpointingLayer):
     """The retention branch of one block: y = g * Wo(head_norm(retention(conv(norm(x0))))).
 
@@ -349,10 +571,17 @@ class RetentionBranch(GradientCheckpointingLayer):
         # beta = sigmoid(b_proj(u)). The half-life grid stays a fixed float per head, so the learned parameters
         # sit near 0, where fp16 resolves small updates.
         self.rule = config.lin_rule
-        if self.rule == "gated_delta":
+        if self.rule in ("gated_delta", "kda"):
             self.a_proj = nn.Linear(d, H, bias=False)
             self.b_proj = nn.Linear(d, H)
             self.dt_bias = nn.Parameter(torch.zeros(H))
+        if self.rule == "kda":
+            # KDA's per-channel decay on top of the per-head one: softplus(a_proj(u) + dt_bias + a_up(a_down(u))) per
+            # (head, key channel). a_up (weight and bias) starts at zero, so every channel starts at its head's decay
+            # and a converted Gated DeltaNet branch computes exactly what it did (convert_kda.py)
+            r = config.lin_gate_rank
+            self.a_down = nn.Linear(d, r, bias=False)
+            self.a_up = nn.Linear(r, H * dk)
         self.gain = nn.Parameter(torch.ones(H, dk))
         self.g = nn.Parameter(torch.full((d,), config.lin_gate_init))
         # Fixed decay half-lives, log-uniform over lin_half_life_range and staggered by block so the blocks
@@ -394,12 +623,31 @@ class RetentionBranch(GradientCheckpointingLayer):
         parameter are copied there first, differentiably, so the gradients land on the parameters where
         they live. The result stays on `device`: move it back with to_device only when it is needed, and
         the branch runs alongside whatever the caller queues on its own GPU in between."""
-        weights = {n: to_device(p, device, host_wait_back=True) for n, p in self.named_parameters()}
+        if BRANCH_WEIGHT_CACHE and torch.is_grad_enabled():
+            weights = self._cached_weights(device)
+        else:
+            weights = {n: to_device(p, device, host_wait_back=True) for n, p in self.named_parameters()}
         x0 = to_device(x0, device, host_wait_back=True)
         doc_pos = to_device(doc_pos, device)
         token_mask = None if token_mask is None else to_device(token_mask, device)
         conv_pos = None if conv_pos is None else to_device(conv_pos, device)
         return self(x0, None, doc_pos, token_mask, weights=weights, conv_pos=conv_pos)
+
+    def _cached_weights(self, device):
+        """This branch's parameters on `device` as leaves, copied once per optimizer step (see BRANCH_WEIGHT_CACHE)."""
+        cache = getattr(self, "_remote_weights", None)
+        if cache is None:
+            cache = self._remote_weights = {}
+        out = {}
+        for name, p in self.named_parameters():
+            ent = cache.get(name)
+            if ent is None or ent[1] != _REMOTE_GEN[0] or ent[0].device != device:
+                if ent is not None and ent[0].grad is not None:
+                    raise RuntimeError("remote branch weight gradients were not flushed (flush_remote_grads) before the next step")
+                ent = cache[name] = (_hop(p.detach(), device).requires_grad_(True), _REMOTE_GEN[0])
+            out[name] = ent[0]
+        _CACHED_BRANCHES.add(self)
+        return out
 
     def _sub(self, name, weights, *args):
         """Submodule `name` applied to args, with its parameters taken from `weights` when given."""
@@ -427,15 +675,28 @@ class RetentionBranch(GradientCheckpointingLayer):
             if layer.is_recurrent_states_initialized[0]:
                 S_init = layer.recurrent_states[0]
         with torch.autocast(device_type=x0.device.type, enabled=False):
-            q, k, v = F.normalize(q.float(), dim=-1, eps=1e-6), F.normalize(k.float(), dim=-1, eps=1e-6), v.float()
+            # CHUNK_MANUAL (V100 switch, 2026-12-04): the raw projections go into the recurrence, which normalizes them
+            # itself and keeps only the raw (fp16) copies for backward (VRAM); it then also takes precedence over fla.
+            raw = CHUNK_MANUAL and self.rule in ("gated_delta", "kda") and cache is None and token_mask is None and q.is_cuda
+            if not raw:
+                q, k, v = F.normalize(q.float(), dim=-1, eps=1e-6), F.normalize(k.float(), dim=-1, eps=1e-6), v.float()
             lam_h = math.log(2) / self._half_life_at(x0.device)
-            if self.rule == "gated_delta":
+            if self.rule in ("gated_delta", "kda"):
                 dt_bias = self.dt_bias if weights is None else weights["dt_bias"]
-                lam = lam_h * F.softplus(self._sub("a_proj", weights, u).float() + dt_bias.float()) / math.log(2)
+                x = self._sub("a_proj", weights, u).float() + dt_bias.float()                  # [B, T, H]
+                if self.rule == "kda":                                                         # [B, T, H, dk]
+                    aup = self._sub("a_up", weights, self._sub("a_down", weights, u)).view(B, T, H, dk)
+                    from . import gated_delta_manual
+                    if raw and gated_delta_manual.FUSED:     # the fused gate kernel takes the parts (kda_manual.KDAGate,
+                        lam = (x.contiguous(), aup, lam_h.float().contiguous())   # made in _recurrence, outside compile)
+                    else:
+                        lam = lam_h[:, None] * F.softplus(x[..., None] + aup.float()) / math.log(2)
+                else:
+                    lam = lam_h * F.softplus(x) / math.log(2)
                 beta = torch.sigmoid(self._sub("b_proj", weights, u).float())
-                o, S = gated_delta_chunked(q, k, v, lam, beta, doc_pos, S_init, self.chunk)
+                o, S = _recurrence(q, k, v, lam, beta, doc_pos, S_init, self.chunk, cache is None and token_mask is None, raw)
             else:
-                o, S = retention_chunked(q, k, v, lam_h, doc_pos, S_init, self.chunk)
+                o, S = _recurrence(q, k, v, lam_h, None, doc_pos, S_init, self.chunk, False)
             y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + self.eps) * gain.float()
         if self.head_gate is not None:
             y = y * torch.sigmoid(self._sub("head_gate", weights, u).float())[..., None]  # [B, T, H, 1]; per token, so nothing to cache

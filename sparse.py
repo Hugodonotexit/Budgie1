@@ -22,13 +22,27 @@ Cost per query: (t / m) + select * m + local + group keys, so ~16k + 1k + 144 at
 select 16, local 128, group 16) instead of ~512k for a dense global layer. Attention scores are materialized, a
 bounded number of query groups at a time (BUDGET), so this needs no custom kernel; with grad enabled each batch of
 groups is checkpointed when there is more than one.
+
+With the "sparse_flex" kernel (kernels.py) a forward from position 0 with no padding (training, eval) runs the same
+attention through FlexAttention instead (flex_sparse_attention): the selection is computed exactly as above, then
+one fused kernel attends over [exact keys | pooled keys | sink], with the selection, the local window, the visible
+pooled blocks and the sink expressed as a block-sparse mask, so no attention scores are materialized.
 """
+
+import functools
+import json
+import os
 
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-BUDGET = 1 << 25   # attention-score (and gathered K/V) elements per batch of query groups
+from . import kernels
+
+# attention-score (and gathered K/V) elements per batch of query groups; with grad on, batches are checkpointed whenever
+# more than one is needed, so a budget that covers the whole sequence saves the recompute (and costs that memory).
+# BUDGIE_SPARSE_BUDGET overrides (2026-11-29, V100 speed work).
+BUDGET = int(os.environ.get("BUDGIE_SPARSE_BUDGET", 1 << 25))
 NEG = float("-inf")
 
 
@@ -93,14 +107,74 @@ def group_sums(q, pos0, kc, blk_ok, scale, g, m, q_ok, G0, nG):
         p = p.sum((1, 2))                                                   # [B, t, nb]
         if q_ok is not None:
             p = p * q_ok[:, s:e, None].to(p.dtype)
-        out.index_add_(1, torch.div(pos, g, rounding_mode="floor") - G0, p)
+        # the queries' groups are consecutive: pad to whole groups and sum, instead of index_add_ with a computed index
+        # (2026-12-04: that indirect index_put fused with the iota/div masks above is what inductor, torch 2.13, fails
+        # on, "vr must not be None for symbol q0", leaving the whole selection code of sparse_attention eager)
+        a = (pos0 + s) % g
+        k = (a + e - s + g - 1) // g
+        j0 = (pos0 + s) // g - G0
+        p = F.pad(p, (0, 0, a, k * g - a - (e - s))).reshape(B, k, g, nb).sum(2)
+        out[:, j0:j0 + k] += p
     return out
 
 
-def _gather(x, tok):
-    """x [B, Hkv, Tk, D], tok [B, nG, L] -> [B, Hkv, nG, L, D]."""
-    bidx = torch.arange(x.shape[0], device=x.device)[:, None, None]
-    return x[bidx, :, tok].permute(0, 3, 1, 2, 4)
+def _gather_eager(x, tok):
+    """x [B, Hkv, Tk, D], tok [B, nG, L] -> [B, Hkv, nG, L, D]. torch.gather with an expanded index gives exactly the
+    values and gradients of the old x[bidx, :, tok].permute(0, 3, 1, 2, 4)."""
+    B, Hkv, _, D = x.shape
+    _, nG, L = tok.shape
+    idx = tok.reshape(B, 1, nG * L, 1).expand(B, Hkv, nG * L, D)
+    return torch.gather(x, 2, idx).view(B, Hkv, nG, L, D)
+
+
+# The gather must stay out of inductor's fusion (2026-11-28): inductor (torch 2.13) fails on it fused into
+# _attend_groups' graph ("vr must not be None for symbol q1", a loop variable missing from ir.py's default loop body).
+# It was first kept out with torch.compiler.disable, but that is a graph break, and a graph break inside the
+# checkpoint() that sparse_attention wraps _attend_groups in makes dynamo run the WHOLE checkpointed function eagerly
+# (every sparse-global layer at 4096 tokens: ~300 eager ops and ~370 copies per micro batch, forward + recompute +
+# backward; 2026-12-04, gdn_v100/copy_trace.py). As a custom op it is one opaque node instead: no fusion, no graph
+# break. Forward torch.gather, backward the scatter-add torch.gather's own autograd does. BUDGIE_SPARSE_GATHER_OP=0:
+# the old disabled function.
+@torch.library.custom_op("budgie::gather_tokens", mutates_args=())
+def _gather_op(x: torch.Tensor, tok: torch.Tensor) -> torch.Tensor:
+    return _gather_eager(x, tok)
+
+
+@_gather_op.register_fake
+def _(x, tok):
+    B, Hkv, _, D = x.shape
+    _, nG, L = tok.shape
+    return x.new_empty(B, Hkv, nG, L, D)
+
+
+@torch.library.custom_op("budgie::gather_tokens_backward", mutates_args=())
+def _gather_op_backward(grad: torch.Tensor, tok: torch.Tensor, Tk: int) -> torch.Tensor:
+    B, Hkv, nG, L, D = grad.shape
+    idx = tok.reshape(B, 1, nG * L, 1).expand(B, Hkv, nG * L, D)
+    return grad.new_zeros(B, Hkv, Tk, D).scatter_add_(2, idx, grad.reshape(B, Hkv, nG * L, D))
+
+
+@_gather_op_backward.register_fake
+def _(grad, tok, Tk):
+    B, Hkv, _, _, D = grad.shape
+    return grad.new_empty(B, Hkv, Tk, D)
+
+
+def _gather_setup(ctx, inputs, output):
+    x, tok = inputs
+    ctx.save_for_backward(tok)
+    ctx.Tk = x.shape[2]
+
+
+def _gather_backward(ctx, grad):
+    (tok,) = ctx.saved_tensors
+    return _gather_op_backward(grad.contiguous(), tok, ctx.Tk), None
+
+
+_gather_op.register_autograd(_gather_backward, setup_context=_gather_setup)
+
+GATHER_OP = os.environ.get("BUDGIE_SPARSE_GATHER_OP", "1") == "1"
+_gather = _gather_op if GATHER_OP else torch.compiler.disable(_gather_eager)
 
 
 def _attend_groups(qg, k, v, kc, vc, c_mask, tok, tok_ok, locc, loc_ok, sinks, scale):
@@ -122,7 +196,11 @@ def _attend_groups(qg, k, v, kc, vc, c_mask, tok, tok_ok, locc, loc_ok, sinks, s
         ls = torch.einsum("bhrngd,bhnld->bhrngl", qg, ks.to(cd)).to(acc) * scale
         logits.append(ls.masked_fill(~tok_ok[:, None, None, :, None, :], NEG))
         values.append(("g", vs.to(cd)))
-    kl, vl = k[:, :, locc], v[:, :, locc]                                   # [B, Hkv, nG, Lw, D]
+    if GATHER_OP:                                   # the same indirect indexing as the selected tokens: same custom op
+        lb = locc[None].expand(B, -1, -1)
+        kl, vl = _gather(k, lb), _gather(v, lb)                              # [B, Hkv, nG, Lw, D]
+    else:
+        kl, vl = k[:, :, locc], v[:, :, locc]
     ll = torch.einsum("bhrngd,bhnld->bhrngl", qg, kl.to(cd)).to(acc) * scale
     logits.append(ll.masked_fill(~loc_ok[:, None, None], NEG))
     values.append(("g", vl.to(cd)))
@@ -179,16 +257,24 @@ def sparse_attention(q, k, v, kc, vc, blk_ok, *, p0, spec, sinks, scale, key_ok=
 
     gs = torch.arange(G0, G1 + 1, device=dev) * g                          # each group's first position
     blocks = torch.arange(nb, device=dev)
-    c_mask = (blocks[None, :] < (gs // m)[:, None])[None]                  # [1, nG, nb]
+    # block j is whole before position x  <=>  j < x // m  <=>  (j + 1) * m <= x (any int x): no floor division of an
+    # index for inductor to propagate (2026-12-04: the clamp_min + // form of cand fused into the masked topk input was
+    # what made inductor, torch 2.13, fail with "vr must not be None for symbol q0", leaving this function eager)
+    ends = (blocks[None, :] + 1) * m
+    c_mask = (ends <= gs[:, None])[None]                                    # [1, nG, nb]
     if blk_ok is not None:
         c_mask = c_mask & blk_ok[:, None]
     nsel = min(n, nb)
-    tok = tok_ok = None
+    tok = tok_ok = top = idx = None
     if nsel:
-        cand = (blocks[None, :] < ((gs - W).clamp_min(0) // m)[:, None])[None]
+        cand = (ends <= (gs - W)[:, None])[None]
         if blk_ok is not None:
             cand = cand & blk_ok[:, None]
         top, idx = S_before.masked_fill(~cand, NEG).topk(nsel, -1)        # [B, nG, nsel]
+    if p0 == 0 and key_ok is None and q_ok is None and blk_ok is None and use_flex(q, spec):
+        sel = None if idx is None else torch.zeros(B, nG, nb, dtype=torch.bool, device=dev).scatter_(2, idx, top > NEG)
+        return flex_sparse_attention(q, k, v, kc, vc, sel, spec, sinks, scale), new_state
+    if nsel:
         tok = (idx[..., None] * m + torch.arange(m, device=dev)).reshape(B, nG, nsel * m)
         tok_ok = (top > NEG)[..., None].expand(B, nG, nsel, m).reshape(B, nG, nsel * m)
         if key_ok is not None:
@@ -206,17 +292,47 @@ def sparse_attention(q, k, v, kc, vc, blk_ok, *, p0, spec, sinks, scale, key_ok=
     L = tok.shape[-1] if tok is not None else 0
     per_group = B * H * g * (1 + nb + L + W + g) + 2 * B * Hkv * (L + W + g) * D
     step = max(1, BUDGET // per_group)
+    args = (qg, k, v, kc, vc, c_mask, tok, tok_ok, locc, loc_ok, sinks, scale, nG, step)
+    if GATHER_OP and SEPARATE_COMPILE and torch.compiler.is_compiling():
+        out = _attend_chunks_compiled(*args)            # its own compiled graph (see _attend_chunks_compiled)
+    else:
+        out = _attend_chunks(*args, _attend_groups)
+    out = out.reshape(B, H, nG * g, D)[:, :, front:front + T]
+    return out.to(q.dtype), new_state
+
+
+def _attend_chunks(qg, k, v, kc, vc, c_mask, tok, tok_ok, locc, loc_ok, sinks, scale, nG, step, fn):
+    """_attend_groups over the query groups, `step` groups at a time, each chunk checkpointed when there is more than
+    one (its scores are recomputed in backward instead of kept). Returns [B, Hkv, rep, nG, g, D]."""
     outs = []
     for a in range(0, nG, step):
         z = min(nG, a + step)
         args = (qg[:, :, :, a:z], k, v, kc, vc, c_mask[:, a:z], None if tok is None else tok[:, a:z],
                 None if tok is None else tok_ok[:, a:z], locc[a:z], loc_ok[:, a:z], sinks, scale)
         if torch.is_grad_enabled() and nG > step:
-            outs.append(checkpoint(_attend_groups, *args, use_reentrant=False))
+            outs.append(checkpoint(fn, *args, use_reentrant=False))
         else:
-            outs.append(_attend_groups(*args))
-    out = torch.cat(outs, 3).reshape(B, H, nG * g, D)[:, :, front:front + T]
-    return out.to(q.dtype), new_state
+            outs.append(fn(*args))
+    return torch.cat(outs, 3)
+
+
+# Inside a compiled decoder layer (2026-12-04): _attend_groups traced into the layer's graph fuses with the selection
+# code before it, and inductor (torch 2.13) fails on that fusion ("vr must not be None for symbol q0", index
+# propagation through an indirect index), which left the whole call eager. So the chunk loop is a graph break of its
+# own and _attend_groups runs as a separately compiled function (one graph per chunk shape) under checkpoint: the
+# attention maths compiled, the selection code compiled with the layer, nothing fused across. Eager callers (no
+# compiled layer) keep the plain function. BUDGIE_SPARSE_SEPARATE_COMPILE=0: _attend_groups traced into the layer.
+SEPARATE_COMPILE = os.environ.get("BUDGIE_SPARSE_SEPARATE_COMPILE", "1") == "1"
+
+
+@functools.cache
+def _attend_groups_compiled():
+    return torch.compile(_attend_groups, dynamic=False)
+
+
+@torch.compiler.disable
+def _attend_chunks_compiled(*args):
+    return _attend_chunks(*args, _attend_groups_compiled())
 
 
 def initial_state(q_before, p0, kc, blk_ok, scale, spec, q_ok=None):
@@ -230,3 +346,163 @@ def initial_state(q_before, p0, kc, blk_ok, scale, spec, q_ok=None):
     nb = min(kc.shape[2], p0 // m)
     S = group_sums(q_before, p0 - g, kc[:, :, :nb], None if blk_ok is None else blk_ok[:, :nb], scale, g, m, q_ok, p0 // g - 1, 1)
     return p0 // g - 1, torch.zeros_like(S[:, 0]), S[:, 0]
+
+
+# ---------------------------------------------------------------------------
+# FlexAttention path
+# ---------------------------------------------------------------------------
+# The keys are laid out as [exact keys, padded to whole tiles | pooled keys, padded | one tile holding the sink], so
+# one softmax covers all four sets, as in _attend_groups. The block mask is built tile by tile from the structure
+# (never a dense T x T mask): a query tile needs the exact-key tiles of its local window and of every block its
+# groups selected, the pooled tiles its groups can see, and the sink tile. Pooled tiles that every query of the tile
+# sees whole are "full" (no mask evaluated); everything else is partial and goes through mask_mod.
+
+FLEX_BLOCK = 128            # tile size of the block mask; must be a multiple of `group` and `compress`
+FLEX_FORCE = False          # tests: use the FlexAttention path on any device (eager flex on the CPU)
+FLEX_KERNEL_OPTIONS = json.loads(os.environ["BUDGIE_FLEX_OPTIONS"]) if os.environ.get("BUDGIE_FLEX_OPTIONS") else None
+
+
+def use_flex(q, spec):
+    """Whether sparse_attention takes the FlexAttention path for these queries."""
+    fits = FLEX_BLOCK % spec["group"] == 0 and FLEX_BLOCK % spec["compress"] == 0
+    return fits and (FLEX_FORCE or kernels.use("sparse_flex", q))
+
+
+@functools.cache
+def _compiled_flex():
+    from torch.nn.attention.flex_attention import flex_attention
+    return torch.compile(flex_attention, dynamic=False)
+
+
+def _tile_blocks(mask):
+    """[B, nQt, nKt] bool -> (num [B, 1, nQt], indices [B, 1, nQt, nKt]) int32, the True tiles first."""
+    num = mask.sum(-1, dtype=torch.int32)[:, None]
+    idx = torch.argsort((~mask).to(torch.uint8), dim=-1, stable=True).to(torch.int32)[:, None]
+    return num, idx
+
+
+def flex_inputs(q, k, v, kc, vc, sel, spec, sinks):
+    """Everything flex_sparse_attention hands to flex_attention: (q, k, v padded and concatenated, mask_mod,
+    score_mod, partial tiles [B, nQt, nKt], full tiles, (query length, key length)). sel [B, nG, nb] bool: the
+    blocks each query group selected (None if none can be)."""
+    m, g, W, Bs = spec["compress"], spec["group"], spec["local"], FLEX_BLOCK
+    B, H, T, D = q.shape
+    Hkv, Tk, nb = k.shape[1], k.shape[2], kc.shape[2]
+    dev, cd = q.device, q.dtype
+    nQt, nEt, nCt = -(-T // Bs), -(-Tk // Bs), -(-nb // Bs)
+    Tq, Te, Tc = nQt * Bs, nEt * Bs, nCt * Bs
+    has_sink = sinks is not None
+    sink_at = Te + Tc                                                       # the sink's key: a zero key and value
+    KV = Te + Tc + (Bs if has_sink else 0)
+
+    def keys(x, xc):
+        parts = [F.pad(x.to(cd), (0, 0, 0, Te - Tk)), F.pad(xc.to(cd), (0, 0, 0, Tc - nb))]
+        return torch.cat(parts + ([x.new_zeros(B, Hkv, Bs, D, dtype=cd)] if has_sink else []), 2)
+
+    qq, kk, vv = F.pad(q, (0, 0, 0, Tq - T)), keys(k, kc), keys(v, vc)
+    nG = -(-T // g)
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        q_idx = torch.clamp(q_idx, max=T - 1)                               # padding queries: as the last real one
+        start = q_idx // g * g                                              # the query's group's first position
+        exact = kv_idx < Tk
+        ok = exact & (kv_idx <= q_idx) & (kv_idx >= start - W)              # local window
+        if sel is not None:
+            blk = torch.clamp(kv_idx // m, max=nb - 1)
+            grp = torch.clamp(q_idx // g, max=nG - 1)
+            ok = ok | (exact & (kv_idx < nb * m) & sel[b, grp, blk])        # selected blocks
+        if nb:
+            j = kv_idx - Te
+            ok = ok | ((j >= 0) & (j < nb) & (j < start // m))              # visible pooled blocks
+        if has_sink:
+            ok = ok | (kv_idx == sink_at)
+        return ok
+
+    score_mod = None
+    if has_sink:
+        sink = sinks.to(torch.promote_types(sinks.dtype, torch.float32))
+
+        def score_mod(score, b, h, q_idx, kv_idx):
+            return torch.where(kv_idx == sink_at, sink[h].to(score.dtype), score)
+
+    # tiles
+    qt = torch.arange(nQt, device=dev)
+    et = torch.arange(nEt, device=dev)
+    lo = (qt * Bs - W).clamp_min(0) // Bs                                   # a tile's first group starts at qt * Bs
+    exact_t = ((et[None] >= lo[:, None]) & (et[None] <= qt[:, None]))[None].expand(B, nQt, nEt)
+    if sel is not None:
+        gpt, bpt = Bs // g, Bs // m
+        s = F.pad(sel, (0, nEt * bpt - nb, 0, nQt * gpt - nG))
+        exact_t = exact_t | s.view(B, nQt, gpt, nEt, bpt).any(4).any(2)
+    ct = torch.arange(nCt, device=dev)
+    g_first = qt * (Bs // g)
+    g_last = torch.clamp((qt + 1) * (Bs // g), max=nG) - 1
+    vis = lambda grp: torch.clamp(grp * g // m, max=nb)                     # pooled blocks a group sees
+    comp_need = (ct[None] * Bs < vis(g_last)[:, None])[None].expand(B, nQt, nCt)
+    comp_full = ((ct[None] + 1) * Bs <= vis(g_first)[:, None])[None].expand(B, nQt, nCt)
+    sink_t = torch.full((B, nQt, 1 if has_sink else 0), True, device=dev)
+    need = torch.cat([exact_t, comp_need, sink_t], -1)
+    full = torch.cat([torch.zeros_like(exact_t), comp_full, torch.zeros_like(sink_t)], -1)
+    return qq, kk, vv, mask_mod, score_mod, need & ~full, full, (Tq, KV)
+
+
+def dense_flex(q, k, v, score_mod=None, block_mask=None, scale=None, enable_gqa=False, kernel_options=None, return_aux=None):
+    """flex_attention's result computed densely with plain autograd ops, from the block mask's mask_mod alone (its
+    tiles are not used): the CPU stand-in, since FlexAttention has no backward on the CPU. Every row must keep a key.
+    return_aux=AuxRequest(lse=True): also the natural-log log-sum-exp of each row's scores, as flex_attention gives it."""
+    from torch.nn.attention.flex_attention import AuxOutput, create_mask
+    B, H, Tq, D = q.shape
+    rep = H // k.shape[1]
+    k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
+    score = (q @ k.transpose(-1, -2)).to(torch.promote_types(q.dtype, torch.float32)) * (D ** -0.5 if scale is None else scale)
+    idx = lambda n, dim: torch.arange(n, device=q.device).view([-1 if d == dim else 1 for d in range(4)])
+    if score_mod is not None:
+        score = score_mod(score, idx(B, 0), idx(H, 1), idx(Tq, 2), idx(k.shape[2], 3))
+    mask = create_mask(block_mask.mask_mod, B, 1, Tq, k.shape[2], device=q.device)
+    score = score.masked_fill(~mask, NEG)
+    out = (torch.softmax(score, -1).to(v.dtype) @ v).to(q.dtype)
+    if return_aux is not None and return_aux.lse:
+        return out, AuxOutput(lse=torch.logsumexp(score, -1), max_scores=None)
+    return out
+
+
+class _SinkGrad(torch.autograd.Function):
+    """Identity on the attention output; gives the sink logits their gradient. The sink is a key whose value is zero
+    and whose score is sinks[h] for every query, so with p = exp(sinks[h] - lse) its softmax weight,
+    d loss / d sinks[h] = sum over batch and queries of p * (dO . 0 - dO . O) = -sum p * (dO . O).
+    flex_attention would compute the same through score_mod's captured buffer, but that scatters into a dense
+    [B, H, queries, keys] fp32 tensor (zeros_and_scatter -> index_put): ~0.3 s per call on the V100, ~40% of a step."""
+
+    @staticmethod
+    def forward(ctx, out, lse, sinks):
+        ctx.save_for_backward(out, lse, sinks)
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        out, lse, sinks = ctx.saved_tensors
+        acc = torch.promote_types(sinks.dtype, torch.float32)
+        p = torch.exp(sinks.to(acc)[None, :, None] - lse.to(acc))                         # [B, H, Tq]
+        d = -(p * (grad_out.to(acc) * out.to(acc)).sum(-1)).sum((0, 2))
+        return grad_out, None, d.to(sinks.dtype)
+
+
+@torch.compiler.disable
+def flex_sparse_attention(q, k, v, kc, vc, sel, spec, sinks, scale):
+    """sparse_attention's result for queries 0 .. T-1 with no padding, through FlexAttention. Returns [B, H, T, D].
+    Kept out of the compiled layer's graph (the block mask is built eagerly from small tile tensors) and run through
+    its own compiled flex_attention: the same code the start-up check runs."""
+    from torch.nn.attention.flex_attention import AuxRequest, BlockMask
+    # the sink's gradient comes from _SinkGrad, not through score_mod (see there): flex_attention sees a constant
+    sink_grad = sinks is not None and sinks.requires_grad and torch.is_grad_enabled()
+    qq, kk, vv, mask_mod, score_mod, partial, full, lengths = flex_inputs(q, k, v, kc, vc, sel, spec,
+                                                                          None if sinks is None else sinks.detach())
+    block_mask = BlockMask.from_kv_blocks(*_tile_blocks(partial), *_tile_blocks(full), BLOCK_SIZE=FLEX_BLOCK,
+                                          mask_mod=mask_mod, seq_lengths=lengths)
+    fn = _compiled_flex() if q.is_cuda else dense_flex                      # FlexAttention has no CPU backward
+    out = fn(qq, kk, vv, score_mod=score_mod, block_mask=block_mask, scale=scale, enable_gqa=kk.shape[1] != q.shape[1],
+             kernel_options=FLEX_KERNEL_OPTIONS, **({"return_aux": AuxRequest(lse=True)} if sink_grad else {}))
+    if sink_grad:
+        out, aux = out
+        out = _SinkGrad.apply(out, aux.lse.detach(), sinks)
+    return out[:, :, :q.shape[2]]

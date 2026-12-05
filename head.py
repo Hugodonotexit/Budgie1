@@ -26,6 +26,11 @@ class AdaptiveSoftmaxHead(nn.Module):
     def __init__(self, config: BudgieConfig):
         super().__init__()
         self.cuts, self.softcap = config.adaptive_cuts, config.logit_softcap
+        # sequence_nll goes through Liger's kernel only for rows at least this long (None / 0: never). It costs 7-12 ms per
+        # row whatever the row's length (four kernel calls and their bookkeeping), so it only pays where rows are long:
+        # on a V100, 16 x 512 tokens ran 6x SLOWER than the chunked path, 2 x 4096 about 5% faster, both at ~7x less
+        # memory (bench_dpo_loss.py, 2026-11-15). train_dpo.py sets it from config.DPO_FUSED_LOSS_MIN_TOKENS.
+        self.fused_sequence_min_tokens = None
         n_tail = len(config.adaptive_cutoffs)
         self.cluster_vectors = nn.Parameter(torch.zeros(n_tail, config.hidden_size)) if n_tail else None
 
@@ -44,10 +49,15 @@ class AdaptiveSoftmaxHead(nn.Module):
     def _token_nll(self, h, rank, table):
         """Per-token negative log-likelihood [N] (0 where ignored) and the valid mask, for hidden
         states h and target ranks (-1 = ignore)."""
-        cuts = self.cuts
         valid, tgt = rank >= 0, rank.clamp_min(0)
         if use("loss", h):
             return self._token_nll_fused(h, valid, tgt, table), valid
+        return self._token_nll_plain(h, rank, table), valid
+
+    def _token_nll_plain(self, h, rank, table):
+        """_token_nll without the fused kernel: per-token NLL [N] (0 where ignored), differentiable."""
+        cuts = self.cuts
+        valid, tgt = rank >= 0, rank.clamp_min(0)
         head, tails = self._logits(h, table)
         head = self._cap(head)
         if tails:
@@ -61,15 +71,23 @@ class AdaptiveSoftmaxHead(nn.Module):
             local = (tgt - cuts[i]).clamp(0, cuts[i + 1] - cuts[i] - 1)
             inside = torch.logsumexp(logits, -1) - logits.gather(1, local[:, None])[:, 0]
             nll = nll + torch.where(cluster == i, inside, torch.zeros_like(inside))
-        return torch.where(valid, nll, torch.zeros_like(nll)), valid
+        return torch.where(valid, nll, torch.zeros_like(nll))
 
     def _clusters(self, tgt):
         """(cluster of every target rank, its row in the first-cluster logits)."""
         cuts = self.cuts
         if len(cuts) > 2:
-            cluster = torch.bucketize(tgt, torch.tensor(cuts[1:-1], device=tgt.device), right=True)
+            cluster = torch.bucketize(tgt, self._bounds(tgt.device), right=True)
             return cluster, torch.where(cluster == 0, tgt, cuts[1] + cluster - 1)
         return torch.zeros_like(tgt), tgt
+
+    def _bounds(self, device):
+        """cuts[1:-1] as a tensor on `device`, built once (a fresh torch.tensor(..., device=cuda) per call is a
+        host-to-device copy that waits for the GPU)."""
+        cache = self.__dict__.setdefault("_bounds_cache", {})
+        if device not in cache:
+            cache[device] = torch.tensor(self.cuts[1:-1], device=device)
+        return cache[device]
 
     def _fused_parts(self, h, valid, tgt, table):
         """What Liger's fused linear cross entropy is run on, one part per cluster: (rows, hidden, weight, target) with
@@ -82,11 +100,21 @@ class AdaptiveSoftmaxHead(nn.Module):
         if self.cluster_vectors is not None:
             weight = torch.cat([weight, self.cluster_vectors.to(weight.dtype)], 0)
         yield None, h, weight, torch.where(valid, head_idx, ignore)
-        for i in range(1, len(table.tok)):
-            rows = (valid & (cluster == i)).nonzero(as_tuple=True)[0]
-            if rows.numel():
+        n = len(table.tok)
+        if n < 2:
+            return
+        # rows of every tail cluster from one stable sort, with a single GPU-host sync for all the counts (was one
+        # nonzero per cluster); stable sort keeps each cluster's rows in ascending order, as nonzero gave them
+        key = torch.where(valid, cluster, torch.full_like(cluster, n))
+        order = torch.sort(key, stable=True).indices
+        counts = torch.bincount(key, minlength=n + 1).tolist()
+        start = counts[0]
+        for i in range(1, n):
+            if counts[i]:
+                rows = order[start:start + counts[i]]
                 local = (tgt.index_select(0, rows) - cuts[i]).clamp(0, cuts[i + 1] - cuts[i] - 1)
                 yield rows, h.index_select(0, rows) @ table.proj[i - 1].weight, table.tok[i].weight, local
+            start += counts[i]
 
     def _fused_loss(self, h, rank, table):
         """Mean negative log-likelihood by Liger's fused linear cross entropy, which never builds the logits. Same value
@@ -136,6 +164,44 @@ class AdaptiveSoftmaxHead(nn.Module):
                 nll, n = self._nll(*args, table)
             total, count = total + nll, count + n
         return total / count.clamp_min(1)
+
+    def _row_nll_fused(self, h, rank, table):
+        """Summed negative log-likelihood of ONE sequence (h [T, d], rank [T]) by Liger's fused linear cross entropy: a
+        scalar, the numerator of _fused_loss. Liger works out the gradient inside its forward pass when its input needs
+        one, and backward only scales it by the incoming gradient: one call per sequence is what lets each sequence be
+        weighted differently (DPO: d loss / d log-likelihood is different for every sequence)."""
+        valid = rank >= 0
+        return sum(linear_cross_entropy(x, w, t, self.softcap, "sum")
+                   for _, x, w, t in self._fused_parts(h, valid, rank.clamp_min(0), table))
+
+    def sequence_nll(self, hidden, labels, table: AdaptiveInput):
+        """Summed next-token negative log-likelihood of each row, [batch] (labels < 0 ignored), with gradients: the
+        per-sequence log-likelihoods preference training (DPO) compares.
+
+        With the fused loss kernel ("loss", kernels.py) and rows of at least `fused_sequence_min_tokens` each row goes
+        through _row_nll_fused, no [tokens, vocabulary] logits ever exist, and with gradients the row is wrapped in a
+        REENTRANT checkpoint: its forward runs without grad (Liger then computes only the loss), and backward runs it again
+        with grad, where Liger's kernel produces the gradients and scales them by that row's own weight. One row's gradient
+        buffers are alive at a time, not all of them. Otherwise: the chunked path, each chunk recomputed in backward."""
+        rows = hidden.shape[0]
+        if self.fused_sequence_min_tokens and hidden.shape[1] >= self.fused_sequence_min_tokens and use("loss", hidden):
+            h3, tgt = hidden[:, :-1], labels[:, 1:].to(hidden.device)
+            rank = torch.where(tgt >= 0, table.rank_of[tgt.clamp_min(0)], torch.full_like(tgt, -1))
+            grad = torch.is_grad_enabled() and hidden.requires_grad
+            row = lambda a, b: self._row_nll_fused(a, b, table)
+            return torch.stack([checkpoint(row, h3[i], rank[i], use_reentrant=True) if grad else row(h3[i], rank[i])
+                                for i in range(rows)]).float()
+        h = hidden[:, :-1].reshape(-1, hidden.shape[-1])
+        tgt = labels[:, 1:].reshape(-1).to(h.device)
+        rank = torch.where(tgt >= 0, table.rank_of[tgt.clamp_min(0)], torch.full_like(tgt, -1))
+        parts = []
+        for start in range(0, h.shape[0], LOSS_CHUNK):
+            args = (h[start:start + LOSS_CHUNK], rank[start:start + LOSS_CHUNK])
+            if torch.is_grad_enabled() and h.requires_grad:
+                parts.append(checkpoint(lambda a, b: self._token_nll_plain(a, b, table), *args, use_reentrant=False))
+            else:
+                parts.append(self._token_nll_plain(*args, table))
+        return torch.cat(parts).view(rows, -1).sum(1)
 
     def log_probs(self, hidden, table: AdaptiveInput):
         """[..., d] -> [..., vocab] log-probabilities, indexed by token id."""

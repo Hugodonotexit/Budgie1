@@ -88,4 +88,5 @@ class DecoderLayer(GradientCheckpointingLayer):
         if getattr(self, "_compiled_call_impl", None) is not None:
             self._whole_compiled, self._compiled_call_impl = self._compiled_call_impl, None
         if compile_halves:
-            self._attn_fn, self._ffn_fn = torch.compile(self._attn_half), torch.compile(self._ffn_half)
+            kw = compile_halves if isinstance(compile_halves, dict) else {}     # torch.compile arguments, e.g. {"mode": ...}
+            self._attn_fn, self._ffn_fn = torch.compile(self._attn_half, **kw), torch.compile(self._ffn_half, **kw)

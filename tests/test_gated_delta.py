@@ -131,3 +131,45 @@ def test_config_default_old_configs_and_round_trip(tmp_path):
     assert BudgieConfig.from_pretrained(tmp_path).lin_rule == "gated_delta"
     tiny_config(branch=False).save_pretrained(tmp_path)
     assert "lin_rule" not in json.loads((tmp_path / "config.json").read_text())
+
+
+def _fake_fla(q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu):
+    """fla's chunk_gated_delta_rule calling convention, computed with the fp64 reference one sequence at a time."""
+    assert scale == 1.0 and output_final_state and q.shape[0] == 1
+    outs, states = [], []
+    for i, (a, b) in enumerate(zip(cu_seqlens_cpu[:-1].tolist(), cu_seqlens_cpu[1:].tolist())):
+        one_doc = torch.arange(1, b - a + 1)[None]
+        S0 = None if initial_state is None else initial_state[i:i + 1]
+        o, S = gated_delta_reference(q[:, a:b], k[:, a:b], v[:, a:b], -g[:, a:b], beta[:, a:b], one_doc, S0)
+        outs.append(o), states.append(S)
+    return torch.cat(outs, 1), torch.cat(states, 0)
+
+
+def test_fla_glue_matches_chunked():
+    """gated_delta_fla's document splitting, carried-in state and per-row final state, with fla's kernel replaced
+    by the reference (fla itself needs a GPU: kernels.self_check tests it there)."""
+    from budgie.retention import gated_delta_fla
+    B, T, H = 3, 90, 2
+    q, k, v, lam, beta = qkv(B, T, H, 16, 8, seed=4)
+    dp = doc_pos(B, T, [[0, 30, 31, 89], [], [55]])       # row 0: starts a document and ends with a one-token one
+    S0 = 0.3 * torch.randn(B, H, 16, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(5))
+    g_o = torch.randn(B, T, H, 8, dtype=torch.float64)
+    results = []
+    for run in (lambda *a: gated_delta_fla(*a, backend=_fake_fla), lambda *a: gated_delta_chunked(*a, 16)):
+        leaves = [t.clone().requires_grad_() for t in (q, k, v, lam, beta, S0)]
+        o, S = run(*leaves[:5], dp, leaves[5])
+        ((o * g_o).sum() + S.sum()).backward()
+        results.append((o, S, *(t.grad for t in leaves)))
+    for a, b in zip(*results):
+        assert torch.allclose(a, b, atol=1e-9), (a - b).abs().max()
+
+
+def test_fla_kernel_on_gpu():
+    """The real fla kernel against the reference (the trainer's start-up check), where a GPU and fla are present."""
+    import pytest
+    from budgie import kernels
+    if not torch.cuda.is_available() or not kernels.available("gated_delta"):
+        pytest.skip("needs CUDA and flash-linear-attention")
+    with torch.random.fork_rng(devices=[0]):
+        torch.manual_seed(0)
+        assert kernels._check_gated_delta(torch.device("cuda")) is None

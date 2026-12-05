@@ -31,10 +31,15 @@ on the causal-conv1d kernel (depthwise_conv2d). Attention is one of two kinds:
                A screenshot at the 4096-token budget is 16384 patches: ~1024 + 256 + 256 keys per query instead of
                16384.
 
+With the fused kernels on (kernels.py), the rotary runs on Liger's RoPE kernel and the window and dense global
+attention on xformers: every window (or image) laid end to end with no padding, one call with a block-diagonal mask.
+
 The pixel shuffle then concatenates each 2 x 2 square of neighbouring patch outputs into one vector, and the
 projector LayerNorm -> Linear -> GELU -> Linear maps those to hidden_size. BudgieModel puts the result in place of the
 <|image|> placeholders, in order.
 """
+
+import functools
 
 import torch
 from torch import nn
@@ -44,17 +49,33 @@ from torch.utils.checkpoint import checkpoint
 from .activations import CenteredDSiLU
 from .configuration_budgie import BudgieConfig
 from .convolution import causal_conv, causal_conv1d_fn
+from .kernels import block_attention, rope_packed, use, use_blocks
 from .norms import QKNorm, RMSNorm
+from .rotary import RotaryEmbedding
 from .sparse import BUDGET, NEG, _attend_groups, compress_kv
 
 
-def rotary_angles(rows, cols, head_dim, theta):
+def rotary_angles(rows, cols, head_dim, theta, scaling=None):
     """(cos, sin) [n, head_dim] in fp64 for patches at (rows, cols) [n] (any float positions): the first half of
-    each head's dimensions rotates with the row, the second with the column, each half-split as RotaryEmbedding."""
+    each head's dimensions rotates with the row, the second with the column, each half-split as RotaryEmbedding.
+
+    `scaling` (the tower's rope_extension; None = off) stretches both axes for bigger images than the tower was trained
+    on, with the text model's RotaryEmbedding over each axis's head_dim / 2 dimensions: {"type": "linear", "factor":
+    s} or {"type": "yarn", "factor": s, "original_max_position_embeddings": L, "beta_fast", "beta_slow"}, L in
+    patches along one axis. cos and sin are multiplied by its attention factor (YaRN's 0.1 ln(s) + 1, or the optional
+    "attention_factor"), so every attention logit is multiplied by its square."""
     quarter = head_dim // 4
-    inv = 1.0 / theta ** (torch.arange(quarter, device=rows.device, dtype=torch.float64) / quarter)
+    mscale = 1.0
+    if scaling:
+        base = {k: v for k, v in scaling.items() if k != "attention_factor"}
+        inv, mscale = RotaryEmbedding(head_dim // 2, theta, base).inv_freq(rows.device)
+        mscale = float(scaling.get("attention_factor", mscale))
+    else:
+        inv = 1.0 / theta ** (torch.arange(quarter, device=rows.device, dtype=torch.float64) / quarter)
     angles = torch.cat([rows.double()[:, None] * inv, cols.double()[:, None] * inv], dim=-1)
     angles = torch.cat([angles, angles], dim=-1)          # half-split: dimension j and j + head_dim/2 share an angle
+    if mscale != 1.0:
+        return angles.cos() * mscale, angles.sin() * mscale
     return angles.cos(), angles.sin()
 
 
@@ -64,6 +85,14 @@ def apply_rotary(x, cos, sin):
     half = x.shape[-1] // 2
     rotated = torch.cat([-x[..., half:], x[..., :half]], dim=-1)
     return (x.to(acc) * cos.to(acc) + rotated.to(acc) * sin.to(acc)).to(x.dtype)
+
+
+def rotate(x, cos, sin):
+    """x [n, heads, head_dim] packed, rotated by (cos, sin) [n, head_dim]: Liger's RoPE kernel when it is on, else
+    apply_rotary (fp32 maths either way, returned in x's dtype)."""
+    if use("rope", x) and cos.dtype == torch.float32:
+        return rope_packed(x, cos, sin)
+    return apply_rotary(x, cos[:, None], sin[:, None])
 
 
 def grid_squares(h, w, size, fill, offset=0, device=None):
@@ -83,34 +112,18 @@ class Layout:
     others as zeros (scattered into the full grid, convolved, gathered back), so a dropped patch never reaches a kept
     one. Windows hold each window's patches first (in grid order) and are cut to the fullest window's count."""
 
-    def __init__(self, spatial_shapes, window, device, keep=None):
-        self.shapes = [tuple(int(n) for n in hw) for hw in spatial_shapes.tolist()]
+    def __init__(self, spatial_shapes, window, device, keep=None, dense_global=False):
+        # Built on the host and copied over without waiting: index arithmetic on a few thousand ints, which as GPU
+        # kernels cost one read back to the host each (.tolist(), nonzero, a max), every one of them draining the GPU's
+        # queue. spatial_shapes / keep on the host cost no read back at all; on the GPU, one each.
+        device = torch.device(device)
+        self.dense_global = dense_global                # global layers: full attention whatever the size (see BudgieViT)
+        if torch.is_tensor(spatial_shapes):
+            spatial_shapes = spatial_shapes.tolist()
+        self.shapes = [tuple(int(n) for n in hw) for hw in spatial_shapes]
         sizes = [h * w for h, w in self.shapes]
         self.offsets = [sum(sizes[:i]) for i in range(len(sizes))]
         self.n = self.n_dense = sum(sizes)
-        self.rows = torch.cat([torch.arange(h, device=device).repeat_interleave(w) for h, w in self.shapes])
-        self.cols = torch.cat([torch.arange(w, device=device).repeat(h) for h, w in self.shapes])
-        windows = torch.cat([grid_squares(h, w, window, self.n, off, device)
-                             for (h, w), off in zip(self.shapes, self.offsets)])        # [windows, window^2], pad = n
-        self.keep_idx = None
-        counts = sizes
-        if keep is not None:
-            keep = keep.to(device=device, dtype=torch.bool)
-            if keep.shape != (self.n_dense,):
-                raise ValueError(f"keep must be [{self.n_dense}] (every patch of every image), got {tuple(keep.shape)}")
-            self.keep_idx = keep.nonzero().squeeze(1)
-            self.n = len(self.keep_idx)
-            remap = torch.full((self.n_dense + 1,), self.n, dtype=torch.long, device=device)
-            remap[self.keep_idx] = torch.arange(self.n, device=device)
-            windows = remap[windows]
-            self.rows, self.cols = self.rows[self.keep_idx], self.cols[self.keep_idx]
-            counts = [int(keep[off:off + s].sum()) for off, s in zip(self.offsets, sizes)]
-        windows = windows.sort(-1).values                                   # real patches first, padding (= n) last
-        windows = windows[:, :max(1, int((windows < self.n).sum(-1).max()))] if len(windows) else windows
-        self.windows = windows
-        self.window_ok = self.windows < self.n
-        # each image's (h, w, first packed patch, packed patches); the same as shapes / offsets without keep
-        self.spans = [(h, w, sum(counts[:i]), c) for i, ((h, w), c) in enumerate(zip(self.shapes, counts))]
         # runs of consecutive images of the same shape: (h, w, first image, images, first patch); each run's patches
         # are one contiguous [images, h, w, C] block, so convs and the stem take a run in one call
         self.runs = []
@@ -120,6 +133,115 @@ class Layout:
                 self.runs[-1] = (h, w, first, count + 1, start)
             else:
                 self.runs.append((*hw, i, 1, off))
+        # rows, columns and windows built per run (a few ops per run, not per image)
+        rows, cols, wins = [], [], []
+        for h, w, _, count, start in self.runs:
+            rows.append(torch.arange(h).repeat_interleave(w).repeat(count))
+            cols.append(torch.arange(w).repeat(h).repeat(count))
+            base = grid_squares(h, w, window, -1, 0)                             # [squares, window^2], pad = -1
+            shift = start + torch.arange(count) * (h * w)
+            wins.append(torch.where(base >= 0, base + shift[:, None, None], self.n).reshape(-1, base.shape[-1]))
+        rows = torch.cat(rows) if rows else torch.zeros(0, dtype=torch.long)
+        cols = torch.cat(cols) if cols else torch.zeros(0, dtype=torch.long)
+        windows = torch.cat(wins) if wins else torch.zeros(0, window * window, dtype=torch.long)  # pad = n
+        keep_idx = None
+        counts = sizes
+        if keep is not None:
+            keep = keep.detach().to(device="cpu", dtype=torch.bool).reshape(-1)
+            if keep.shape != (self.n_dense,):
+                raise ValueError(f"keep must be [{self.n_dense}] (every patch of every image), got {tuple(keep.shape)}")
+            self.keep_host = keep
+            keep_idx = keep.nonzero().squeeze(1)
+            self.n = len(keep_idx)
+            remap = torch.full((self.n_dense + 1,), self.n, dtype=torch.long)
+            remap[keep_idx] = torch.arange(self.n)
+            windows = remap[windows]
+            rows, cols = rows[keep_idx], cols[keep_idx]
+            cs = F.pad(keep.long().cumsum(0), (1, 0))
+            starts = torch.tensor(self.offsets, dtype=torch.long)
+            counts = (cs[starts + torch.tensor(sizes, dtype=torch.long)] - cs[starts]).tolist()
+        windows = windows.sort(-1).values                                   # real patches first, padding (= n) last
+        windows = windows[:, :max(1, int((windows < self.n).sum(-1).max()))] if len(windows) else windows
+        window_ok = windows < self.n
+        self._host = (windows, window_ok)
+        self.device = device
+        self.rows, self.cols = _to_device(rows, device), _to_device(cols, device)
+        self.windows, self.window_ok = _to_device(windows, device), _to_device(window_ok, device)
+        self.keep_idx = None if keep_idx is None else _to_device(keep_idx, device)
+        # each image's (h, w, first packed patch, packed patches); the same as shapes / offsets without keep
+        self.spans = [(h, w, sum(counts[:i]), c) for i, ((h, w), c) in enumerate(zip(self.shapes, counts))]
+        self._packing = None
+
+    def window_packing(self):
+        """(order, inverse, seqlens) for block_attention: order [n] the packed patches window by window (every patch
+        is in exactly one window), inverse its inverse permutation, seqlens the windows' patch counts (empty windows
+        left out). Built once per Layout, on the host, and shared by all its windowed layers."""
+        if self._packing is None:
+            windows, ok = self._host
+            order = windows[ok]
+            inverse = torch.empty_like(order)
+            inverse[order] = torch.arange(len(order))
+            seqlens = [c for c in ok.sum(-1).tolist() if c]
+            self._packing = _to_device(order, self.device), _to_device(inverse, self.device), seqlens
+        return self._packing
+
+
+def _to_device(t, device):
+    """A host tensor on `device` without waiting for the GPU: pinned (PyTorch's caching host allocator, which keeps the
+    buffer until the copy has run), then a non-blocking copy."""
+    if device.type != "cuda":
+        return t.to(device)
+    return t.pin_memory().to(device, non_blocking=True)
+
+
+def _use_rows(x, k, channels):
+    """Whether depthwise_conv2d takes the causal-conv1d row path for x (channels = channels per call)."""
+    # the kernel call packs k*C channels into one sequence; causal-conv1d requires that divisible by 8
+    # (the stem's first conv, directly on the 3-channel image, is not: C=3, k*C=9)
+    return x.is_cuda and causal_conv1d_fn is not None and k <= 4 and (k * channels) % 8 == 0
+
+
+def _conv2d(x, weight):
+    """_conv_block's cuDNN / oneDNN path: one grouped conv2d."""
+    n, H, W, C = x.shape
+    m, k = weight.shape[0], weight.shape[-1]
+    xc = x.permute(0, 3, 1, 2)
+    xc = xc if m == 1 else xc.repeat(1, m, 1, 1)
+    y = F.conv2d(xc, weight.reshape(m * C, 1, k, k), padding=k // 2, groups=m * C)    # [n, m*C, H, W]
+    return y.permute(0, 2, 3, 1).reshape(n, H, W, m, C)
+
+
+# Inductor's oneDNN conv lowering fails on dynamic shapes: on the CPU the conv stays out of compiled graphs (a
+# compiled stem breaks its graph there); on a GPU Inductor hands it to cuDNN inside the graph
+_conv2d_cpu = torch.compiler.disable(_conv2d)
+
+
+def _conv_block(x, weight, rows: bool):
+    """x [n, H, W, C] (channels last), weight [m, C, k, k] (m filters per channel, k odd) -> [n, H, W, m, C]: filter
+    set j convolves every channel, zero outside each image. One kernel call for all m filter sets (see
+    depthwise_conv2d). BudgieViT.compile_layers compiles it, so the copies around the kernel fuse."""
+    n, H, W, C = x.shape
+    m, k = weight.shape[0], weight.shape[-1]
+    p = k // 2
+    weight = weight.to(x.dtype)
+    if not rows:
+        return _conv2d(x, weight) if x.is_cuda else _conv2d_cpu(x, weight)
+    seq = F.pad(x.reshape(n * H, W, C), (0, 0, 0, p)).repeat(1, 1, m * k)            # [n*H, W + p, m*k*C]
+    w = weight.permute(0, 2, 1, 3).reshape(m * k * C, k)                              # channel (j*k + i)*C + c
+    y = causal_conv(seq.transpose(1, 2), w)[..., p:]                                  # [n*H, m*k*C, W]
+    y = y.transpose(1, 2).reshape(n, H, W, m, k, C)
+    out = y[:, :, :, :, p]
+    for i in range(k):
+        shift = i - p                                                                 # out[r] += y_i[r + shift]
+        if shift > 0:
+            out = out + F.pad(y[:, shift:, :, :, i], (0, 0, 0, 0, 0, 0, 0, shift))
+        elif shift < 0:
+            out = out + F.pad(y[:, :shift, :, :, i], (0, 0, 0, 0, 0, 0, -shift, 0))
+    return out
+
+
+# _conv_block, or its compiled form once BudgieViT.compile_layers has run (shared by every conv of every layer)
+_CONV_BLOCK = {"fn": _conv_block}
 
 
 def depthwise_conv2d(x, weight, rows=None):
@@ -130,25 +252,31 @@ def depthwise_conv2d(x, weight, rows=None):
     row is one sequence, the k kernel rows are k stacked copies of the channels in ONE call, each made centred by
     padding p zeros on the right and dropping the first p outputs, and the k results are summed with kernel row i
     shifted by i - p rows. Elsewhere (the CPU) it is one oneDNN depthwise conv2d. rows=True/False forces a path."""
-    n, H, W, C = x.shape
     k = weight.shape[-1]
-    p = k // 2
-    weight = weight.to(x.dtype)
     if rows is None:
-        rows = x.is_cuda and causal_conv1d_fn is not None and k <= 4
-    if not rows:
-        return F.conv2d(x.permute(0, 3, 1, 2), weight[:, None], padding=p, groups=C).permute(0, 2, 3, 1)
-    seq = F.pad(x.reshape(n * H, W, C), (0, 0, 0, p)).repeat(1, 1, k)           # [n*H, W + p, k*C], channels last
-    y = causal_conv(seq.transpose(1, 2), weight.transpose(0, 1).reshape(k * C, k))[..., p:]   # [n*H, k*C, W]
-    y = y.transpose(1, 2).reshape(n, H, W, k, C)
-    out = y[:, :, :, p]
-    for i in range(k):
-        shift = i - p                                                              # out[r] += y_i[r + shift]
-        if shift > 0:
-            out = out + F.pad(y[:, shift:, :, i], (0, 0, 0, 0, 0, shift))
-        elif shift < 0:
-            out = out + F.pad(y[:, :shift, :, i], (0, 0, 0, 0, -shift, 0))
-    return out
+        rows = _use_rows(x, k, x.shape[-1])
+    return _conv_block(x, weight[None], rows)[:, :, :, 0]
+
+
+def packed_convs(convs, x, layout, index=None):
+    """The DepthwiseConv2ds `convs` (same channels and k) on x [patches of all images, C] (Layout order), each image
+    over its own grid -> one [patches, C] per conv. They share one scatter into the grid, one kernel call per run of
+    same-shape images and one gather back. index (optional, [patches]): return the rows in that order instead
+    (window_packing's order), folded into the gather."""
+    C = x.shape[-1]
+    weight = torch.stack([c.weight for c in convs])                                   # [m, C, k, k]
+    rows = _use_rows(x, weight.shape[-1], len(convs) * C)
+    if layout.keep_idx is not None:                 # dropped patches are zeros in the grid
+        x = x.new_zeros(layout.n_dense, C).index_copy(0, layout.keep_idx, x)
+    block = _CONV_BLOCK["fn"] if rows else _conv_block      # the oneDNN path is one conv call (and fails dynamic in Inductor)
+    outs = [block(x[start:start + n * h * w].view(n, h, w, C), weight, rows).reshape(n * h * w, len(convs), C)
+            for h, w, _, n, start in layout.runs]
+    out = outs[0] if len(outs) == 1 else torch.cat(outs)
+    if layout.keep_idx is not None:
+        index = layout.keep_idx if index is None else layout.keep_idx[index]
+    if index is not None:
+        out = out[index]
+    return out.unbind(1)
 
 
 class DepthwiseConv2d(nn.Module):
@@ -173,13 +301,7 @@ class DepthwiseConv2d(nn.Module):
     def packed(self, x, layout):
         """x [patches of all images, C] (Layout order) -> the same, each image convolved over its own grid; one call
         per run of same-shape images."""
-        C = x.shape[-1]
-        if layout.keep_idx is not None:                 # dropped patches are zeros in the grid
-            x = x.new_zeros(layout.n_dense, C).index_copy(0, layout.keep_idx, x)
-        outs = [self(x[start:start + n * h * w].view(n, h, w, C)).reshape(n * h * w, C)
-                for h, w, _, n, start in layout.runs]
-        out = outs[0] if len(outs) == 1 else torch.cat(outs)
-        return out if layout.keep_idx is None else out[layout.keep_idx]
+        return packed_convs([self], x, layout)[0]
 
 
 def patches_to_image(patches, h, w, patch, channels):
@@ -232,6 +354,9 @@ def _pad_row(x):
 
 def window_attention(q, k, v, layout):
     """q, k, v [n, heads, D] packed; every patch attends to the patches of its window exactly."""
+    if use_blocks(q):                                   # windows end to end, no padding, one xformers / flash call
+        order, inverse, seqlens = layout.window_packing()
+        return block_attention(q[order], k[order], v[order], seqlens, q.shape[-1] ** -0.5)[inverse]
     idx, ok = layout.windows, layout.window_ok
     qw, kw, vw = (_pad_row(x)[idx].transpose(1, 2) for x in (q, k, v))         # [windows, heads, window^2, D]
     out = F.scaled_dot_product_attention(qw, kw, vw, attn_mask=ok[:, None, None, :]).transpose(1, 2)
@@ -258,7 +383,7 @@ def sparse_attention_2d(q, k, v, k_raw, h, w, spec, pool_score):
     centre = (m - 1) / 2
     br = torch.arange(nb, device=dev) // nbc
     bc = torch.arange(nb, device=dev) % nbc
-    cos, sin = rotary_angles(br * m + centre, bc * m + centre, D, theta)
+    cos, sin = rotary_angles(br * m + centre, bc * m + centre, D, theta, spec.get("rope_extension"))
     kc = apply_rotary(kc, cos, sin)                                            # [1, heads, nb, D]
 
     # each block's window: blocks per window side = W // m
@@ -303,13 +428,140 @@ def sparse_attention_2d(q, k, v, k_raw, h, w, spec, pool_score):
     return q.new_zeros(T, H, D).index_copy(0, flat[ok], out[ok].to(cd))
 
 
+def flex_fits(spec):
+    """Whether flex_sparse_attention_2d's layout works for this spec: a tile (sparse.FLEX_BLOCK queries or keys) holds
+    whole compress x compress blocks, and a window whole tiles."""
+    from .sparse import FLEX_BLOCK
+    m, W = spec["compress"], spec["window"]
+    return W % m == 0 and FLEX_BLOCK % (m * m) == 0 and (W * W) % FLEX_BLOCK == 0
+
+
+def flex_length(n):
+    """Padded query length for FlexAttention: n rounded up to a multiple of max(1,024, the largest power of two <= n / 4),
+    so the compiled kernel sees a few lengths (each one compiles once) and at most a quarter is padding."""
+    step = max(1024, 1 << max(0, n.bit_length() - 3))
+    return -(-n // step) * step
+
+
+@functools.lru_cache(maxsize=256)
+def _window_order(h, w, W, m):
+    """(idx [Tp], inverse [h * w], block rows [Tp / m^2], block cols) on the host for an h x w row-major image:
+    the grid padded to whole W x W windows and read window by window (row-major), inside a window block by block
+    (m x m blocks, row-major), inside a block patch by patch (row-major). idx holds each position's patch, or h * w
+    for padding; inverse is each patch's position."""
+    T = h * w
+    Hp, Wp = -(-h // W) * W, -(-w // W) * W
+    a = W // m
+
+    def order(x):
+        return x.reshape(Hp // W, a, m, Wp // W, a, m).permute(0, 3, 1, 4, 2, 5).reshape(-1)
+
+    grid = torch.full((Hp, Wp), T, dtype=torch.long)
+    grid[:h, :w] = torch.arange(T).view(h, w)
+    idx = order(grid)
+    rows = order(torch.arange(Hp)[:, None].expand(Hp, Wp))
+    cols = order(torch.arange(Wp)[None, :].expand(Hp, Wp))
+    real = idx < T
+    inverse = torch.empty(T, dtype=torch.long)
+    inverse[idx[real]] = torch.arange(idx.numel())[real]
+    return idx, inverse, rows[::m * m] // m, cols[::m * m] // m
+
+
+@torch.compiler.disable
+def flex_sparse_attention_2d(q, k, v, k_raw, h, w, spec, pool_score):
+    """sparse_attention_2d's result through FlexAttention (kernel "vision_flex"): no attention scores materialized,
+    no chunk recompute. The image is put in window order (_window_order): every m x m block is m^2 consecutive
+    positions and every window W^2 consecutive positions, so the query groups, the selected blocks and the local
+    windows are all runs of positions and one block-sparse mask over [exact keys | pooled keys] expresses them. The
+    selection is computed exactly as in sparse_attention_2d (same scores, same candidates, same top-k).
+
+    Padding (the grid's padding to whole windows, then the length to flex_length) is masked as keys; padding queries
+    see the pooled keys only and are dropped. Everything a compiled kernel sees (lengths, the mask's captured tensors
+    and constants) depends on the padded length only, so images of different sizes share compiled code."""
+    from torch.nn.attention.flex_attention import BlockMask
+    from . import sparse
+    m, W, n, theta = spec["compress"], spec["window"], spec["select"], spec["rope_theta"]
+    T, H, D = q.shape
+    g, WW, Bs = m * m, W * W, sparse.FLEX_BLOCK
+    dev, cd = q.device, q.dtype
+    scale = D**-0.5
+    idx_h, inverse_h, brow_h, bcol_h = _window_order(h, w, W, m)
+    Tp = idx_h.numel()
+    nbp = Tp // g
+    Tq = flex_length(Tp)                               # a multiple of 1,024: of W^2 = 256 and of the tile
+    nGq = Tq // g                                      # query groups / exact blocks at the padded length
+    Tc = -(-nGq // Bs) * Bs                            # pooled keys, padded to whole tiles
+    idx, inverse, brow, bcol = (_to_device(t, dev) for t in (idx_h, inverse_h, brow_h, bcol_h))
+    ok = idx < T
+
+    qr, kr, vr, krr = (_pad_row(x)[idx] for x in (q, k, v, k_raw))           # [Tp, H, D], window order
+    # pooled keys / values of every block (block = g consecutive positions), keys rotated at the block's centre
+    kc, vc, blk_ok = compress_kv(krr.permute(1, 0, 2)[None], vr.permute(1, 0, 2)[None], pool_score, g, key_ok=ok[None])
+    blk_ok = blk_ok[0]                                                         # [nbp]
+    centre = (m - 1) / 2
+    cos, sin = rotary_angles(brow * m + centre, bcol * m + centre, D, theta, spec.get("rope_extension"))
+    kc = apply_rotary(kc, cos, sin)                                            # [1, H, nbp, D]
+
+    # selection, as sparse_attention_2d: each group's summed softmax over the pooled blocks, its own window excluded
+    win = torch.arange(nbp, device=dev) // (WW // g)
+    with torch.no_grad():
+        qg = qr.view(nbp, g, H, D).permute(2, 0, 1, 3)                         # [H, groups, g, D]
+        tok_ok = ok.view(nbp, g)
+        S = torch.zeros(nbp, nbp, device=dev, dtype=kc.dtype)
+        step = max(1, BUDGET // max(1, H * g * nbp))
+        kcq = kc[0].to(cd)
+        for a in range(0, nbp, step):
+            z = min(nbp, a + step)
+            lg = torch.einsum("hngd,hjd->hngj", qg[:, a:z], kcq).to(S.dtype) * scale
+            p = torch.softmax(lg.masked_fill(~blk_ok, NEG), -1) * tok_ok[a:z, :, None]
+            S[a:z] = p.sum((0, 2))
+        cand = blk_ok[None, :] & (win[None, :] != win[:, None])
+        top, pick = S.masked_fill(~cand, NEG).topk(min(n, nbp), -1)
+        sel = torch.zeros(nGq, nGq, dtype=torch.bool, device=dev)
+        sel[:nbp].scatter_(1, pick, top > NEG)                                 # [groups, blocks] at the padded size
+
+    def pad(x, length):                                                        # [1, H, L, D] -> [1, H, length, D]
+        return F.pad(x, (0, 0, 0, length - x.shape[2]))
+
+    qq = pad(qr.permute(1, 0, 2)[None], Tq)
+    kk = torch.cat([pad(kr.permute(1, 0, 2)[None], Tq), pad(kc.to(cd), Tc)], 2)
+    vv = torch.cat([pad(vr.permute(1, 0, 2)[None], Tq), pad(vc.to(cd), Tc)], 2)
+    key_ok = torch.cat([ok, ok.new_zeros(Tq - Tp)])                            # [Tq]
+    pool_ok = torch.cat([blk_ok, blk_ok.new_zeros(Tc - nbp)])                  # [Tc]
+
+    def mask_mod(b, hh, q_idx, kv_idx):
+        ke = torch.clamp(kv_idx, max=Tq - 1)
+        exact = (kv_idx < Tq) & key_ok[ke]
+        local = ke // WW == q_idx // WW
+        chosen = sel[q_idx // g, ke // g]
+        pooled = (kv_idx >= Tq) & pool_ok[torch.clamp(kv_idx - Tq, min=0, max=Tc - 1)]
+        return (exact & (local | chosen)) | pooled
+
+    # tiles: exact tiles = the query tile's window (local) and every tile holding a block one of its groups selected;
+    # a local tile with no padding key is full (every pair passes), pooled tiles are full when no block in them is empty
+    nQt, nCt, bpt, tpw = Tq // Bs, Tc // Bs, Bs // g, WW // Bs
+    t = torch.arange(nQt, device=dev)
+    local_t = t[:, None] // tpw == t[None, :] // tpw
+    sel_t = sel.view(nQt, bpt, nQt, bpt).any(3).any(1)
+    key_full = key_ok.view(nQt, Bs).all(-1)
+    pool_t = pool_ok.view(nCt, Bs)
+    exact_need, exact_full = local_t | sel_t, local_t & key_full[None, :]
+    need = torch.cat([exact_need, pool_t.any(-1)[None].expand(nQt, nCt)], -1)[None]
+    full = torch.cat([exact_full, pool_t.all(-1)[None].expand(nQt, nCt)], -1)[None]
+    block_mask = BlockMask.from_kv_blocks(*sparse._tile_blocks(need & ~full), *sparse._tile_blocks(full), BLOCK_SIZE=Bs,
+                                          mask_mod=mask_mod, seq_lengths=(Tq, Tq + Tc))
+    fn = sparse._compiled_flex() if q.is_cuda else sparse.dense_flex          # FlexAttention has no CPU backward
+    out = fn(qq, kk, vv, block_mask=block_mask, scale=scale, kernel_options=sparse.FLEX_KERNEL_OPTIONS)
+    return out[0].permute(1, 0, 2)[inverse].to(cd)                             # [T, H, D], row-major again
+
+
 def global_attention(q, k, v, k_raw, layout, spec, pool_score):
     """The global layers: full attention up to dense_max_patches patches, compressed + selected above. Consecutive
     dense images with the same number of patches go through one batched SDPA; the packed sequence is cut with one
     split (per-image slices cost a full-size gradient buffer each in the backward pass)."""
     groups = []                                         # [first patch, images, patches each, dense, (h, w)]
     for h, w, off, count in layout.spans:
-        dense = h * w <= spec["dense_max_patches"]
+        dense = h * w <= spec["dense_max_patches"] or layout.dense_global
         if layout.keep_idx is not None and not dense:
             raise NotImplementedError(f"keep (masked patches) with a {h} x {w} image: compressed + selected attention "
                                       f"needs the full grid; masked images must be <= dense_max_patches patches")
@@ -323,9 +575,13 @@ def global_attention(q, k, v, k_raw, layout, spec, pool_score):
     for (_, n, c, dense, (h, w)), qi, ki, vi, kri in zip(groups, *(x.split(sizes) for x in (q, k, v, k_raw))):
         if c == 0:
             outs.append(qi)
+        elif dense and use_blocks(qi):
+            outs.append(block_attention(qi, ki, vi, [c] * n, D ** -0.5))
         elif dense:
             qb, kb, vb = (x.view(n, c, H, D).transpose(1, 2) for x in (qi, ki, vi))
             outs.append(F.scaled_dot_product_attention(qb, kb, vb).transpose(1, 2).reshape(n * c, H, D))
+        elif use("vision_flex", qi) and flex_fits(spec):
+            outs.append(flex_sparse_attention_2d(qi, ki, vi, kri, h, w, spec, pool_score))
         else:
             outs.append(sparse_attention_2d(qi, ki, vi, kri, h, w, spec, pool_score))
     return outs[0] if len(outs) == 1 else torch.cat(outs)
@@ -349,23 +605,41 @@ class VisionAttention(nn.Module):
         self.pool_score = nn.Parameter(torch.zeros(self.heads, self.head_dim)) if is_global else None
 
     def project(self, xq, xkv, cos, sin):
-        """The per-patch part (no layout): projections, QK-norm, rotary. BudgieViT.compile_layers compiles it."""
+        """The per-patch part (no layout): projections, QK-norm, rotary. BudgieViT.compile_layers compiles it.
+        q, k and k_raw come out in v's dtype (under autocast the norms' fp32 weights would otherwise make them fp32)."""
         n = xq.shape[0]
         q = self.q_proj(xq).view(n, self.heads, self.head_dim)
         k, v = self.kv_proj(xkv).view(n, 2, self.heads, self.head_dim).unbind(1)
         q, k_raw = self.q_norm(q), self.k_norm(k)
-        q, k = apply_rotary(q, cos[:, None], sin[:, None]), apply_rotary(k_raw, cos[:, None], sin[:, None])
-        return q, k, v, k_raw
+        q, k = rotate(q, cos, sin), rotate(k_raw, cos, sin)
+        return q.to(v.dtype), k.to(v.dtype), v, k_raw.to(v.dtype)
 
-    def forward(self, x, cos, sin, layout):
-        """-> the attention output before o_proj, [patches, heads * head_dim]."""
-        xq = self.q_conv.packed(x, layout) if self.q_conv is not None else x
-        xkv = self.kv_conv.packed(x, layout) if self.kv_conv is not None else x
-        q, k, v, k_raw = self.project(xq, xkv, cos, sin)
-        if self.is_global:
-            out = global_attention(q, k, v, k_raw, layout, self.t, self.pool_score)
+    def windowed_fused(self, x):
+        """Whether this layer runs its windows on xformers in window order (see forward)."""
+        return not self.is_global and use_blocks(x)
+
+    def forward(self, x, cos, sin, layout, windowed=None):
+        """-> the attention output before o_proj, [patches, heads * head_dim]. windowed = (order, cos, sin) (the
+        window_packing order and the angles in it; BudgieViT passes it when windowed_fused): Q, K and V are made
+        directly in window order (the order folded into the convs' gather) and the output stays in it; VisionLayer
+        puts it back with the inverse inside its compiled mid."""
+        order = None
+        if windowed is not None:
+            order, cos, sin = windowed
+        if self.q_conv is not None:
+            xq, xkv = packed_convs([self.q_conv, self.kv_conv], x, layout, index=order)
         else:
-            out = window_attention(q, k, v, layout)
+            xq = xkv = x if order is None else x[order]
+        q, k, v, k_raw = self.project(xq, xkv, cos, sin)
+        # attention in the dtype of q, k, v: autocast (the tower's compute dtype) stays out of the sparse maths
+        with torch.autocast(x.device.type, enabled=False):
+            if order is not None:
+                _, _, seqlens = layout.window_packing()
+                out = block_attention(q, k, v, seqlens, q.shape[-1] ** -0.5)
+            elif self.is_global:
+                out = global_attention(q, k, v, k_raw, layout, self.t, self.pool_score)
+            else:
+                out = window_attention(q, k, v, layout)
         return out.reshape(x.shape[0], -1)
 
 
@@ -381,14 +655,15 @@ class VisionFeedForward(nn.Module):
         hidden = len(widths) - 2
         self.activations = nn.ModuleList([CenteredDSiLU() if i == hidden // 2 else nn.SiLU() for i in range(hidden)])
 
-    def core(self, x):
-        """The linear layers and activations (no layout). BudgieViT.compile_layers compiles it."""
+    def core(self, x, residual=None):
+        """The linear layers and activations (no layout), plus `residual` if given. BudgieViT.compile_layers compiles it."""
         for linear, activation in zip(self.layers[:-1], self.activations):
             x = activation(linear(x))
-        return self.layers[-1](x)
+        x = self.layers[-1](x)
+        return x if residual is None else residual + x
 
-    def forward(self, x, layout):
-        return self.core(self.conv.packed(x, layout) if self.conv is not None else x)
+    def forward(self, x, layout, residual=None):
+        return self.core(packed_convs([self.conv], x, layout)[0] if self.conv is not None else x, residual)
 
 
 class VisionLayer(nn.Module):
@@ -402,14 +677,21 @@ class VisionLayer(nn.Module):
     def pre(self, x):
         return self.attn_norm(x)
 
-    def mid(self, x, a):
-        """x + o_proj(attention), and that normed for the FFN."""
+    def mid(self, x, a, inverse=None):
+        """x + o_proj(attention), and that normed for the FFN. inverse: a is in window order, put back first."""
+        if inverse is not None:
+            a = a[inverse]
         x = x + self.attn.o_proj(a)
         return x, self.ffn_norm(x)
 
-    def forward(self, x, cos, sin, layout):
-        x, h = self.mid(x, self.attn(self.pre(x), cos, sin, layout))
-        return x + self.ffn(h, layout)
+    def forward(self, x, cos, sin, layout, windowed=None):
+        """windowed: (order, inverse, cos, sin) in window order, used when this layer is windowed on xformers."""
+        if windowed is not None and self.attn.windowed_fused(x):
+            order, inverse, cos_w, sin_w = windowed
+            x, h = self.mid(x, self.attn(self.pre(x), cos, sin, layout, (order, cos_w, sin_w)), inverse)
+        else:
+            x, h = self.mid(x, self.attn(self.pre(x), cos, sin, layout))
+        return self.ffn(h, layout, residual=x)
 
 
 class BudgieViT(nn.Module):
@@ -425,29 +707,48 @@ class BudgieViT(nn.Module):
         self.layers = nn.ModuleList([VisionLayer(t, (i + 1) % t["global_every"] == 0) for i in range(t["num_hidden_layers"])])
         self.norm = RMSNorm(t["hidden_size"], t["rms_norm_eps"])
         self.gradient_checkpointing = False   # set by a trainer: recompute each layer in the backward pass
+        # set by train_tower_mae.py: with keep (masked patches), the global layers attend in full among the kept
+        # patches of an image of any size (MAE keeps a quarter: 4,096 of a 4,096-token image's 16,384), instead of
+        # refusing images above dense_max_patches, which compressed + selected attention would need whole
+        self.masked_dense_global = False
 
-    def compile_layers(self, **kwargs):
-        """torch.compile the per-patch parts of every layer (norms, projections, QK-norm, rotary, the FFN's linear
-        layers and activations, residual adds), with dynamic shapes so any number of patches reuses one graph. The
-        layout-dependent parts (convs, window gathers, global attention) stay eager: their shapes change with every
-        image size. All layers share the compiled code (their parameters are graph inputs)."""
+    def compile_layers(self, stem=True, **kwargs):
+        """torch.compile the per-patch parts of every layer (norms, projections, QK-norm, rotary, the window-order
+        gather back, the FFN's linear layers and activations, both residual adds), the final norm, the 2-D convs'
+        block (_conv_block: the copies around the causal-conv1d kernel) and, with stem, the conv stem's
+        full-resolution part, with dynamic shapes so any number of patches reuses one graph (the stem: automatic,
+        static until a second shape shows up). What stays eager is per layout: the convs' scatter / gather, the
+        global attention's grouping and the attention kernels themselves. All layers share the compiled code (their
+        parameters are graph inputs). Calling it again does nothing."""
+        if getattr(self, "_compiled", False):
+            return self
         kwargs.setdefault("dynamic", True)
         for layer in self.layers:
             layer.pre = torch.compile(layer.pre, **kwargs)
             layer.mid = torch.compile(layer.mid, **kwargs)
             layer.attn.project = torch.compile(layer.attn.project, **kwargs)
             layer.ffn.core = torch.compile(layer.ffn.core, **kwargs)
+        self.norm.forward = torch.compile(self.norm.forward, **kwargs)
+        if _CONV_BLOCK["fn"] is _conv_block:
+            _CONV_BLOCK["fn"] = torch.compile(_conv_block, **kwargs)
+        if stem and self.stem is not None:
+            self.stem.images = torch.compile(self.stem.images, **{**kwargs, "dynamic": None})
+        self._compiled = True
         return self
 
     def forward(self, pixel_values, pixel_attention_mask, spatial_shapes, keep=None):
         """-> [patches of all images, hidden_size], image after image, each row-major. With keep (bool [all patches],
         Layout order) only the kept patches, in order: the dropped ones' pixels are zeroed before the stem and they
         are left out of every layer (masked image modelling; images of at most dense_max_patches patches)."""
-        layout = Layout(spatial_shapes, self.t["window"], pixel_values.device, keep)
+        layout = Layout(spatial_shapes, self.t["window"], pixel_values.device, keep,
+                        dense_global=self.masked_dense_global and keep is not None)
         if keep is not None:                            # dropped patches' pixels never reach the stem
-            valid = pixel_attention_mask.bool()
-            per_image = torch.zeros(valid.shape, dtype=pixel_values.dtype, device=pixel_values.device)
-            per_image[valid] = keep.to(device=pixel_values.device, dtype=pixel_values.dtype)
+            # each image's valid patches come first (as the stem reads them): its keep slice goes to its first h * w
+            # positions, built on the host (a boolean index_put on the GPU reads its count back to the host)
+            per_image = torch.zeros(pixel_attention_mask.shape, dtype=torch.bool)
+            for b, ((h, w), off) in enumerate(zip(layout.shapes, layout.offsets)):
+                per_image[b, :h * w] = layout.keep_host[off:off + h * w]
+            per_image = _to_device(per_image, pixel_values.device).to(pixel_values.dtype)
             pixel_values = pixel_values * per_image[..., None]
         if self.stem is not None:
             if self.gradient_checkpointing and torch.is_grad_enabled():   # full-resolution activations: recompute
@@ -460,12 +761,36 @@ class BudgieViT(nn.Module):
             x = x[layout.keep_idx]
         acc = torch.promote_types(x.dtype, torch.float32)
         cos, sin = (c.to(acc) for c in rotary_angles(layout.rows, layout.cols, self.t["head_dim"], self.t["rope_theta"]))
+        # rope_extension (YaRN for images bigger than trained) in the global layers only: a windowed layer never sees
+        # an offset past window - 1 at any image size, and its attention temperature should not change either
+        ext = self.t.get("rope_extension")
+        cos_g, sin_g = cos, sin
+        if ext:
+            cos_g, sin_g = (c.to(acc) for c in rotary_angles(layout.rows, layout.cols, self.t["head_dim"],
+                                                             self.t["rope_theta"], ext))
+        windowed = None                                 # window order for the windowed layers on xformers
+        if any(layer.attn.windowed_fused(x) for layer in self.layers):
+            order, inverse, _ = layout.window_packing()
+            windowed = (order, inverse, cos[order], sin[order])
         for layer in self.layers:
+            c, s = (cos_g, sin_g) if layer.attn.is_global else (cos, sin)
             if self.gradient_checkpointing and torch.is_grad_enabled():
-                x = checkpoint(layer, x, cos, sin, layout, use_reentrant=False)
+                x = checkpoint(layer, x, c, s, layout, windowed, use_reentrant=False)
             else:
-                x = layer(x, cos, sin, layout)
+                x = layer(x, c, s, layout, windowed)
         return self.norm(x)
+
+
+def shuffle_index(shapes, s, device):
+    """The gather that does the pixel shuffle for every image at once: [tokens * s * s] patch indices into the
+    packed tower output, each output token's s x s square of patches in (dy, dx) order, tokens row-major, image after
+    image. out[idx].view(-1, s * s * C) == the per-image view / permute."""
+    idx, off = [], 0
+    for h, w in shapes:
+        g = torch.arange(h * w, device=device).view(h // s, s, w // s, s).permute(0, 2, 1, 3).reshape(-1)
+        idx.append(g + off)
+        off += h * w
+    return torch.cat(idx)
 
 
 class BudgieVision(nn.Module):
@@ -478,6 +803,21 @@ class BudgieVision(nn.Module):
         self.proj_norm = nn.LayerNorm(width)
         self.fc1 = nn.Linear(width, config.hidden_size)
         self.fc2 = nn.Linear(config.hidden_size, config.hidden_size)
+        # set by a trainer: tower and projector under torch.autocast to this dtype (fp32 weights stay the masters);
+        # None = the weights' dtype. The attention itself runs in the dtype autocast gives Q, K, V (VisionAttention).
+        self.compute_dtype = None
+
+    def compile(self, **kwargs):
+        """torch.compile the tower (BudgieViT.compile_layers) and the projector. Calling it again does nothing."""
+        self.tower.compile_layers(**kwargs)
+        if not getattr(self, "_compiled", False):
+            self.project = torch.compile(self.project, **{"dynamic": True, **kwargs})
+            self._compiled = True
+        return self
+
+    def project(self, h):
+        """Pixel-shuffled tower output [tokens, s*s*C] -> [tokens, hidden_size]."""
+        return self.fc2(F.gelu(self.fc1(self.proj_norm(h.to(self.fc1.weight.dtype)))))
 
     def forward(self, pixel_values, pixel_attention_mask, spatial_shapes):
         """-> [sum over images of rows * cols / pixel_shuffle^2, hidden_size]: every image's tokens, row-major, image
@@ -488,11 +828,8 @@ class BudgieVision(nn.Module):
             if h % s or w % s or h * w != valid:
                 raise ValueError(f"image patch grid {h} x {w} must be a multiple of pixel_shuffle {s} each way and match its "
                                  f"{valid} unpadded patches (BudgieProcessor sizes images this way)")
-        out = self.tower(pixel_values, pixel_attention_mask, spatial_shapes)
-        c, merged, off = out.shape[-1], [], 0
-        for h, w in shapes:
-            img = out[off:off + h * w]
-            off += h * w
-            merged.append(img.view(h // s, s, w // s, s, c).permute(0, 2, 1, 3, 4).reshape(-1, s * s * c))
-        h = torch.cat(merged).to(self.fc1.weight.dtype)
-        return self.fc2(F.gelu(self.fc1(self.proj_norm(h))))
+        dt = self.compute_dtype
+        with torch.autocast(pixel_values.device.type, dtype=dt or torch.float32, enabled=dt is not None):
+            out = self.tower(pixel_values, pixel_attention_mask, spatial_shapes)
+            h = out[shuffle_index(shapes, s, out.device)].view(-1, s * s * out.shape[-1])
+            return self.project(h)

@@ -77,7 +77,11 @@ class BudgiePreTrainedModel(PreTrainedModel):
                     module.g.fill_(self.config.lin_gate_init)
                 if not getattr(module.gain, "_is_hf_initialized", False):
                     module.gain.fill_(1.0)
-                if module.rule == "gated_delta":
+                if module.rule == "kda":
+                    for t in (module.a_up.weight, module.a_up.bias):   # every channel starts at its head's decay
+                        if not getattr(t, "_is_hf_initialized", False):
+                            t.zero_()
+                if module.rule in ("gated_delta", "kda"):
                     if not getattr(module.a_proj.weight, "_is_hf_initialized", False):
                         module.a_proj.weight.zero_()        # decay starts exactly at the head's half-life
                     if not getattr(module.dt_bias, "_is_hf_initialized", False):
@@ -116,6 +120,7 @@ class BudgieModel(BudgiePreTrainedModel):
         # Set by a trainer (not saved): a torch.device to run every block's retention branch on, alongside
         # the block's local layers on the model's own GPU. Forwards without a cache only.
         self.branch_device = None
+        self.branch_remote_blocks = None   # with branch_device: which blocks' branches run there (None: every block)
         # Set by set_long_context_mode (not saved): the HostPool and the segment length of the retention branch.
         self.offload_pool = None
         self.branch_segment = None
@@ -272,13 +277,14 @@ class BudgieModel(BudgiePreTrainedModel):
                 if pos == 0:
                     block_input = x
                     branch.record_stats = self.record_branch_stats
-                    if remote is not None:  # queued now, so the other GPU works through it during the local layers
+                    on_remote = remote is not None and (self.branch_remote_blocks is None or block in self.branch_remote_blocks)
+                    if on_remote:  # queued now, so the other GPU works through it during the local layers
                         pending = branch.forward_on(remote, block_input, doc_pos_remote, mask_remote, conv_pos_remote)
                 if pos == self._sum_pos:  # the branch reads the stream from the start of the block and is summed in at the SUM
                     if segmented and token_mask is None:
                         pool = self.offload_pool if torch.is_grad_enabled() else None
                         out = branch.forward_segmented(block_input, doc_pos, self.branch_segment, pool, sample_pos).to(x.dtype)
-                    elif remote is None:
+                    elif not on_remote:
                         out = branch(block_input, cache, doc_pos, token_mask, conv_pos=sample_pos).to(x.dtype)
                     else:
                         out, pending = to_device(pending.to(x.dtype), x.device), None
@@ -350,8 +356,13 @@ class BudgieForCausalLM(BudgiePreTrainedModel, GenerationMixin):
         pixel_attention_mask=None,
         spatial_shapes=None,
         document_starts=None,
+        loss_reduction: str = "mean",
         **kwargs,
     ) -> CausalLMOutputWithPast:
+        """loss_reduction (with labels): "mean" = mean next-token NLL over the unignored tokens (training);
+        "sequence" = each row's summed NLL, shape [batch], with gradients (preference training, train_dpo.py)."""
+        if loss_reduction not in ("mean", "sequence"):
+            raise ValueError(f"loss_reduction must be 'mean' or 'sequence', not {loss_reduction!r}")
         if labels is not None and self.config.has_vision:
             v = self.config.vision_config               # the image span is input, never something to predict
             ids = torch.tensor([v[k] for k in IMAGE_ID_KEYS], device=labels.device)
@@ -371,7 +382,9 @@ class BudgieForCausalLM(BudgiePreTrainedModel, GenerationMixin):
         )
         hidden, table = out.last_hidden_state, self.model.embed.adaptive
         if labels is not None:
-            return CausalLMOutputWithPast(loss=self.head.loss(hidden, labels, table), logits=None, past_key_values=out.past_key_values)
+            loss = (self.head.sequence_nll(hidden, labels, table) if loss_reduction == "sequence"
+                    else self.head.loss(hidden, labels, table))
+            return CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=out.past_key_values)
         keep = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         return CausalLMOutputWithPast(logits=self.head.log_probs(hidden[:, keep, :], table), past_key_values=out.past_key_values)
 

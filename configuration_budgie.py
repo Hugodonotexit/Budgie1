@@ -29,7 +29,7 @@ DEFAULT_PATTERN = ("S", "D2-4", "D4-16", "D16-64", "D4-16", "D2-4", "S", BRANCH_
 # under all of them.
 NGRAM_HASH_BASES = (1000003, 1000033, 1000037, 1000039, 1000081, 1000099, 1000117, 1000121)
 SHARED_KINDS = ("D32-128", "D64-256", "G_shared")
-LIN_RULES = ("retention", "gated_delta")
+LIN_RULES = ("retention", "gated_delta", "kda")
 # Compressed + selected global attention (see sparse.py) in every `every`-th block's global layers (2: the 2nd, 4th, ...).
 DEFAULT_SPARSE_GLOBAL = {"every": 2, "compress": 64, "select": 16, "group": 16, "local": 128}
 # Image input (vision.py), off unless `vision_config` is set: Budgie's own vision transformer (`tower`, trained from
@@ -38,7 +38,8 @@ DEFAULT_SPARSE_GLOBAL = {"every": 2, "compress": 64, "select": 16, "group": 16, 
 # global_every-th layer; 2-D depthwise convs on Q, K/V and the FFN, and a conv stem), a pixel shuffle that merges each `pixel_shuffle` x `pixel_shuffle` patch square
 # into one token, and an MLP projector into the residual stream. One token = 32 x 32 px (patch 16 x shuffle 2), as in
 # Qwen3-VL / Qwen3.5. The processor resizes each image, keeping its aspect ratio, to between `min_image_tokens` and
-# `max_image_tokens` tokens (a 1920 x 1080 screenshot fits at full resolution, 60 x 34 = 2040). The ids are the
+# `max_image_tokens` tokens (a 1920 x 1080 screenshot fits at full resolution, 60 x 34 = 2040, and a 3840 x 2160
+# one too, 120 x 68 = 8160). The ids are the
 # tokenizer's <|image|> / <|image_start|> / <|image_end|> / <|image_row|> (were <reserved_15..18>, which no training
 # shard contains); <|image_row|> ends every row of image tokens, so the model sees the grid's width.
 DEFAULT_VISION_CONFIG = {
@@ -51,10 +52,14 @@ DEFAULT_VISION_CONFIG = {
               "window": 16, "global_every": 4, "compress": 4, "select": 16, "dense_max_patches": 1536,
               # convs: `conv` x `conv` depthwise 2-D convs on Q, K/V and the FFN input of every layer (0 = none), and a
               # conv stem (stage widths before hidden_size, one per halving of patch_size; None = a Linear patch embedding)
-              "conv": 3, "stem": [64, 128, 256]},
+              "conv": 3, "stem": [64, 128, 256],
+              # positions for images bigger than trained (vision.rotary_angles; the global layers only): None, or
+              # {"type": "yarn", "factor": s, "original_max_position_embeddings": patches along one axis,
+              #  "beta_fast", "beta_slow", optional "attention_factor"} as the text model's rope_extension
+              "rope_extension": None},
     "pixel_shuffle": 2,
     "min_image_tokens": 64,
-    "max_image_tokens": 4096,
+    "max_image_tokens": 8192,                  # was 4,096 until 2026-11-13 (VISION_8192_PLAN.md)
     "image_token_id": 18,
     "image_start_id": 19,
     "image_end_id": 20,
@@ -63,7 +68,7 @@ DEFAULT_VISION_CONFIG = {
 IMAGE_ID_KEYS = ("image_token_id", "image_start_id", "image_end_id", "image_row_id")
 VISION_KEYS = tuple(DEFAULT_VISION_CONFIG)
 LINEAR_BRANCH_KEYS = ("lin_rule", "lin_heads", "lin_head_dim", "lin_conv_kernel", "lin_chunk", "lin_half_life_range", "lin_gate_init", "lin_head_gate",
-                      "lin_base_heads", "lin_head_stages")
+                      "lin_base_heads", "lin_head_stages", "lin_gate_rank")
 
 
 def check_vision_config(v, vocab_size, reserved_ids):
@@ -73,6 +78,7 @@ def check_vision_config(v, vocab_size, reserved_ids):
     if set(v) != set(VISION_KEYS):
         raise ValueError(f"vision_config needs exactly the keys {sorted(VISION_KEYS)}, got {sorted(v)}")
     t = v["tower"] = dict(v["tower"])
+    t.setdefault("rope_extension", None)                # configs from before 2026-11-13 have no rope_extension
     if set(t) != set(DEFAULT_VISION_CONFIG["tower"]):
         raise ValueError(f"vision_config tower needs exactly the keys {sorted(DEFAULT_VISION_CONFIG['tower'])}, got {sorted(t)}")
     for key in ("hidden_size", "num_hidden_layers", "num_attention_heads", "head_dim", "patch_size", "num_channels",
@@ -97,6 +103,15 @@ def check_vision_config(v, vocab_size, reserved_ids):
     if t["head_dim"] % 4:
         raise ValueError(f"vision_config tower head_dim must be a multiple of 4 (2-D rotary: two halves, each split in two), got {t['head_dim']}")
     t["rope_theta"], t["rms_norm_eps"] = float(t["rope_theta"]), float(t["rms_norm_eps"])
+    if t["rope_extension"] is not None:
+        ext = t["rope_extension"] = dict(t["rope_extension"])
+        if ext.get("type") not in ("linear", "yarn") or float(ext.get("factor", 0)) < 1:
+            raise ValueError(f"vision_config tower rope_extension needs type 'linear' or 'yarn' and factor >= 1, got {ext}")
+        if ext["type"] == "yarn" and not ext.get("original_max_position_embeddings"):
+            raise ValueError("vision_config tower rope_extension type 'yarn' needs original_max_position_embeddings "
+                             "(patches along one axis)")
+        if "attention_factor" in ext and not float(ext["attention_factor"]) > 0:
+            raise ValueError(f"vision_config tower rope_extension attention_factor must be > 0, got {ext['attention_factor']}")
     for key in ("pixel_shuffle", "min_image_tokens", "max_image_tokens"):
         v[key] = int(v[key])
     if v["pixel_shuffle"] < 1 or not 1 <= v["min_image_tokens"] <= v["max_image_tokens"]:
@@ -177,6 +192,9 @@ class BudgieConfig(PretrainedConfig):
     state's current value at that key is erased (the delta rule), with a per-token write strength beta and a
     per-token decay that starts at the head's half-life and learns to shorten or lengthen it; less forgetful
     at long range because a new fact replaces the old one at its key instead of piling on top of it.
+    "kda" (Kimi Delta Attention, Kimi Linear 2025): the same delta rule with the decay per key channel instead of per
+    head: lam [B, T, H, dk] = the head's half-life times softplus(a_proj(u) + dt_bias + a_up(a_down(u))), where the
+    low-rank (`lin_gate_rank`) a_up starts at zero, so a converted Gated DeltaNet starts as exactly the same function.
     A config.json written before `lin_rule` existed has a retention branch and loads as "retention".
     `lin_head_gate` adds a per-token, per-head sigmoid gate on the branch's head outputs.
     `lin_base_heads` is set when a trained branch was widened (grow_branch.py): its first `lin_base_heads`
@@ -224,6 +242,7 @@ class BudgieConfig(PretrainedConfig):
         lin_head_gate=True,
         lin_base_heads=None,
         lin_head_stages=None,
+        lin_gate_rank=64,
         rms_norm_eps=1e-5,
         rope_theta=500000.0,
         rope_extension=None,
@@ -312,6 +331,7 @@ class BudgieConfig(PretrainedConfig):
         if lin_rule not in LIN_RULES:
             raise ValueError(f"lin_rule must be one of {LIN_RULES}, got {lin_rule!r}")
         self.lin_rule = lin_rule
+        self.lin_gate_rank = int(lin_gate_rank)
         if stages is not None:
             self.lin_base_heads = stages[0]
         if self.has_branch:
@@ -408,6 +428,8 @@ class BudgieConfig(PretrainedConfig):
             for key in ("lin_base_heads", "lin_head_stages"):
                 if d.get(key) is None:
                     d.pop(key, None)        # a branch that was never widened writes the same config.json as before
+            if d.get("lin_rule") != "kda":
+                d.pop("lin_gate_rank", None)   # only the per-channel gate has it: older config.json files stay the same
         return d
 
     def lin_stages(self):

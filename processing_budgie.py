@@ -2,7 +2,7 @@
 
 Text marks each image with one <|image|> (the chat template writes one per {"type": "image"} part). Each image is
 resized, keeping its aspect ratio, to whole 32 x 32 px tokens (patch 16 x pixel_shuffle 2) with between
-min_image_tokens and max_image_tokens in all (64..4096 by default; Qwen3-VL's smart_resize rule), so a 1920 x 1080
+min_image_tokens and max_image_tokens in all (64..8192 by default; Qwen3-VL's smart_resize rule), so a 1920 x 1080
 screenshot stays at full resolution (60 x 34 tokens). Its <|image|> becomes
 
     <|image_start|> (cols x <|image|> <|image_row|>) x rows <|image_end|>

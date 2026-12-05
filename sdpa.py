@@ -3,7 +3,8 @@
 import torch
 import torch.nn.functional as F
 
-from .kernels import FLAGS, attention_backward, attention_forward
+from . import sink_fused
+from .kernels import FLAGS, attention_backward, attention_forward, flash_backward, flash_forward, flash_supported
 
 SINK_PAD = 8  # extra head-dim columns for the sink; 8 keeps the memory-efficient kernel's alignment
 
@@ -86,12 +87,16 @@ def _window_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: 
     """q [B, Tq, H, D], k, v [B, Tk, H, D] contiguous; mask_type 1 = causal from the top left (Tq == Tk), 2 = from
     the bottom right (the queries are the last Tq of the Tk keys). Returns (output [B, Tq, H, D], L [B, H, Tq] fp32)."""
     T = q.shape[1]
-    if FLAGS["attention"] and (window is None or mask_type == 1):    # xformers' CUTLASS kernel (config.FUSED_KERNELS)
+    if flash_supported(q):                                           # FlashAttention 2 (config.FUSED_KERNELS "flash")
+        out, lse = flash_forward(q, k, v, scale, window, mask_type)
+    elif FLAGS["attention"] and (window is None or mask_type == 1):  # xformers' CUTLASS kernel (config.FUSED_KERNELS)
         out, lse = attention_forward(q, k, v, scale, window, mask_type)
     else:
         out, lse, _, _, _, _ = torch.ops.aten._efficient_attention_forward(
             q, k, v, None, None, None, None, None, 0.0, mask_type, True, scale=scale, window_size=window)
         lse = lse[:, :, :T]
+    if sink_fused.usable(out):                                       # one kernel for the sink's rescaling (sink_fused.py)
+        return sink_fused.forward(out, lse, sinks)
     total = torch.logaddexp(lse, sinks.float()[None, :, None])
     out = (out.float() * torch.exp(lse - total).transpose(1, 2)[..., None]).to(q.dtype)
     return out, total.contiguous()
@@ -108,16 +113,23 @@ def _window_attention_backward(grad: torch.Tensor, q: torch.Tensor, k: torch.Ten
                                total: torch.Tensor, sinks: torch.Tensor, scale: float, window: int | None,
                                mask_type: int = 1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     T = q.shape[1]
-    grad = grad.contiguous()
-    if FLAGS["attention"] and (window is None or mask_type == 1):
+    fused = sink_fused.usable(out)
+    if fused:                                                        # dO contiguous + the sink's gradient in one pass
+        grad, dsink = sink_fused.backward(grad, out, total, sinks)
+    else:
+        grad = grad.contiguous()
+    if flash_supported(q):
+        dq, dk, dv = flash_backward(grad, q, k, v, out, total, scale, window, mask_type)
+    elif FLAGS["attention"] and (window is None or mask_type == 1):
         dq, dk, dv = attention_backward(grad, q, k, v, out, total, scale, window, mask_type)
     else:
         lse = F.pad(total, (0, (-T) % 32)).contiguous()          # the kernel keeps its log-sum-exp padded to 32
         unused = torch.zeros((), dtype=torch.int64)              # dropout seed / offset; no dropout
         dq, dk, dv, _ = torch.ops.aten._efficient_attention_backward(
             grad, q, k, v, None, out, None, None, T, k.shape[1], lse, 0.0, unused, unused, mask_type, False, scale=scale, window_size=window)
-    dot = (grad.float() * out.float()).sum(-1).transpose(1, 2)                   # <dO_i, O_i>, [B, H, T]
-    dsink = -(torch.exp(sinks.float()[None, :, None] - total) * dot).sum((0, 2)).to(sinks.dtype)
+    if not fused:
+        dot = (grad.float() * out.float()).sum(-1).transpose(1, 2)               # <dO_i, O_i>, [B, H, T]
+        dsink = -(torch.exp(sinks.float()[None, :, None] - total) * dot).sum((0, 2)).to(sinks.dtype)
     return dq, dk, dv, dsink
 
 

@@ -233,3 +233,81 @@ def test_chunked_long_sequence_path_matches_plain():
         if n in want:
             assert (p.grad - want[n]).abs().max() <= 1e-12 * max(1.0, want[n].abs().max().item()), n
     assert "self_attn.pool_score" in want
+
+
+FLEX_CASES = [(SPEC, 12), ({"every": 1, "compress": 5, "select": 2, "group": 4, "local": 4}, 20),
+              ({"every": 1, "compress": 3, "select": 50, "group": 1, "local": 2}, 6),
+              ({"every": 1, "compress": 4, "select": 3, "group": 4, "local": 9}, 8)]
+
+
+def _with_grads(q, k, v, u, sinks, spec, flex, monkeypatch):
+    monkeypatch.setattr(sparse, "FLEX_FORCE", flex)
+    leaves = [t.clone().requires_grad_() for t in (q, k, v, u) + ((sinks,) if sinks is not None else ())]
+    out, state = run(*leaves[:4], leaves[4] if sinks is not None else None, spec, 0.35)
+    (out * torch.linspace(-1, 1, out.numel(), dtype=out.dtype).view_as(out)).sum().backward()
+    return [out, *state[1:]] + [t.grad for t in leaves]
+
+
+@pytest.mark.parametrize("spec,block", FLEX_CASES)
+def test_flex_matches_pytorch_path(spec, block, monkeypatch):
+    """The FlexAttention path (eager flex on the CPU) gives the PyTorch path's output, state and gradients."""
+    monkeypatch.setattr(sparse, "FLEX_BLOCK", block)
+    for T, with_sink in ((53, True), (53, False), (7, True), (2 * block, True)):
+        q, k, v, u, sinks = inputs(T=T)
+        want = _with_grads(q, k, v, u, sinks if with_sink else None, spec, False, monkeypatch)
+        got = _with_grads(q, k, v, u, sinks if with_sink else None, spec, True, monkeypatch)
+        for a, b in zip(got, want):
+            assert (a - b).abs().max() <= 1e-10, (T, with_sink, (a - b).abs().max())
+
+
+@pytest.mark.parametrize("spec,block", FLEX_CASES)
+def test_flex_tiles_cover_the_mask(spec, block, monkeypatch):
+    """The block mask the fused kernel reads: every (query, key) the mask allows lies in a needed tile, full tiles
+    are allowed everywhere (the kernel evaluates no mask there), and no tile is both."""
+    from torch.nn.attention.flex_attention import create_mask
+    monkeypatch.setattr(sparse, "FLEX_BLOCK", block)
+    monkeypatch.setattr(sparse, "FLEX_FORCE", True)
+    seen = []
+    real = sparse.flex_sparse_attention
+    monkeypatch.setattr(sparse, "flex_sparse_attention", lambda *a: seen.append(a) or real(*a))
+    for T in (53, 4 * block + 1):
+        q, k, v, u, sinks = inputs(T=T)
+        run(q, k, v, u, sinks, spec, 0.35)
+        qq, kk, vv, mask_mod, _, partial, full, (Tq, KV) = sparse.flex_inputs(*seen[-1][:8])
+        B = q.shape[0]
+        dense = create_mask(mask_mod, B, 1, Tq, KV, device="cpu")[:, 0]
+        tiles = dense.view(B, Tq // block, block, KV // block, block)
+        assert not (tiles.any(4).any(2) & ~(partial | full)).any(), "an allowed key outside every needed tile"
+        assert not (full & ~tiles.all(4).all(2)).any(), "a full tile with masked entries"
+        assert not (partial & full).any()
+
+
+def test_flex_kernel_on_gpu():
+    """The fused FlexAttention kernel against the PyTorch path (the trainer's start-up check), where CUDA is present."""
+    from budgie import kernels
+    if not torch.cuda.is_available() or not kernels.available("sparse_flex"):
+        pytest.skip("needs CUDA and FlexAttention")
+    with torch.random.fork_rng(devices=[0]):
+        torch.manual_seed(0)
+        assert kernels._check_sparse_flex(torch.device("cuda")) is None
+
+
+@pytest.mark.parametrize("spec,block", FLEX_CASES)
+def test_dense_flex_matches_flex_attention(spec, block, monkeypatch):
+    """The CPU stand-in (dense_flex, which the other flex tests run through) against FlexAttention's own eager
+    forward with the same block mask, mask_mod and score_mod."""
+    from torch.nn.attention.flex_attention import BlockMask, flex_attention
+    monkeypatch.setattr(sparse, "FLEX_BLOCK", block)
+    monkeypatch.setattr(sparse, "FLEX_FORCE", True)
+    seen = []
+    real = sparse.flex_sparse_attention
+    monkeypatch.setattr(sparse, "flex_sparse_attention", lambda *a: seen.append(a) or real(*a))
+    q, k, v, u, sinks = inputs(T=53)
+    with torch.no_grad():
+        run(q, k, v, u, sinks, spec, 0.35)
+        qq, kk, vv, mask_mod, score_mod, partial, full, lengths = sparse.flex_inputs(*seen[-1][:8])
+        bm = BlockMask.from_kv_blocks(*sparse._tile_blocks(partial), *sparse._tile_blocks(full), BLOCK_SIZE=block,
+                                      mask_mod=mask_mod, seq_lengths=lengths)
+        a = flex_attention(qq, kk, vv, score_mod=score_mod, block_mask=bm, scale=0.35, enable_gqa=True)
+        b = sparse.dense_flex(qq, kk, vv, score_mod=score_mod, block_mask=bm, scale=0.35, enable_gqa=True)
+    assert (a - b).abs().max() <= 1e-10
