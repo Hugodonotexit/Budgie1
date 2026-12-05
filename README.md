@@ -24,8 +24,11 @@ The model is trained by growing it one block at a time, so smaller depths matter
 
 > Status: the code, tokenizer and tests are working. The layout changed on 2026-11-04 (one global layer per block, a
 > Gated DeltaNet branch) and again on 2026-11-06 (narrower, 10 layers per block, image input), before the restarted
-> training produced a checkpoint; the Budgie1.0 models are not published yet. Until they are, the examples below build a
-> randomly initialised model.
+> training produced a checkpoint. On 2026-12-05 the branch rule `lin_rule="kda"` (per-channel decay, [below](#architecture-in-short))
+> was added, and the stage-4 training run switched from Gated DeltaNet to it at step 14,500 by a function-preserving
+> conversion; eval NLL stayed continuous (2.2040 at step 14,500, 2.2004 at 16,000). The default `BudgieConfig()` and
+> `config.json` still use Gated DeltaNet. The Budgie1.0 models are not published yet. Until they are, the examples below
+> build a randomly initialised model.
 
 ## Install
 
@@ -44,20 +47,35 @@ results; the kernel is a little faster on GPU.
 
 ### Optional fused kernels
 
-`budgie/kernels.py` can run the RMSNorm / QK-norm and rotary embedding with Liger's Triton kernels, the embedding lookups with
-Liger's embedding kernel, the loss with Liger's fused linear cross entropy (summed for training, per token for evaluation;
-the vocabulary logits are never built), and the window attention through xformers' CUTLASS kernel. They are off by default and
-every call site keeps its PyTorch path:
+`budgie/kernels.py` can switch on these kernels. They are off by default and every call site keeps its PyTorch path:
+
+| Group (`configure` key) | Kernel | Used for | Package |
+|---|---|---|---|
+| `liger` | `rms_norm`, `rope`, `loss`, `embedding` | RMSNorm / QK-norm, rotary (also the vision tower's 2-D rotary), fused linear cross entropy on every adaptive-softmax cluster (the vocabulary logits are never built), embedding lookups | `liger-kernel` |
+| `xformers` | `attention` | the sink-merged window attention; the vision tower's window and dense global attention (`block_attention`: every window laid end to end, one call with a block-diagonal mask) | `xformers` |
+| `flash_attn` | `flash` | FlashAttention 2 for the same window attention (fp16 / bf16, Sm80+, not the V100); takes precedence over `attention`. Without xformers it also runs the tower's `block_attention` (variable-length kernel) | `flash-attn` |
+| `fla` | `gated_delta` | flash-linear-attention's `chunk_gated_delta_rule` for the Gated DeltaNet branch (each document a variable-length sequence); training and eval forwards only. Not used for KDA | `flash-linear-attention` |
+| `flex` | `sparse_flex`, `vision_flex` | FlexAttention for the compressed + selected global layers (text) and the tower's compressed + selected attention: one block-sparse kernel instead of materialised scores | torch |
 
 ```python
 from budgie import kernels
-kernels.configure(liger=True, xformers=True)     # or one kernel: rms_norm, rope, loss, embedding, attention; or BUDGIE_KERNELS=liger,xformers
+kernels.configure(liger=True, xformers=True)     # a group, or one kernel by name (rms_norm, flash, sparse_flex, ...); or BUDGIE_KERNELS=liger,xformers
 print(kernels.self_check(torch.device("cuda")))  # runs each enabled kernel on small tensors against PyTorch; a failing one switches itself off
 ```
 
+`pip install -e ".[kernels]"` installs Liger and xformers only; `flash-attn` and `flash-linear-attention` are installed
+separately. Some fused paths are on by default whenever they can run, each with an environment switch to the plain path:
+the attention sink's rescaling as one Triton kernel each way (`sink_fused.py`, `BUDGIE_SINK_FUSED=0`), document-masked
+convolutions through causal-conv1d's `seq_idx` (`BUDGIE_DOC_CONV_KERNEL=0`), and two patches to Liger's fused linear
+cross entropy that remove GPU-host syncs and redundant copies with bitwise-equal results (`BUDGIE_FLCE_NOSYNC=0`,
+`BUDGIE_FLCE_LEAN=0`). The linear branch has its own backward paths and switches (`BUDGIE_BRANCH_*`), described in
+[docs/architecture.md](docs/architecture.md#computing-the-branch); all are off by default.
+
 Liger kernels the architecture has no use for (SwiGLU / GeGLU, LayerNorm, modulated RMSNorm, multi-token attention, softmax,
-sparsemax, mHC, the int2 x int8 matmul) are not used. `tests/test_kernels.py` (needs a CUDA GPU) compares every kernel with the PyTorch path on the
-model's own code, forward and backward.
+sparsemax, mHC, the int2 x int8 matmul) are not used. `tests/test_kernels.py` (needs a CUDA GPU) compares the Liger and
+xformers kernels with the PyTorch path on the model's own code, forward and backward; the fla and FlexAttention paths
+are tested in `tests/test_gated_delta.py`, `tests/test_sparse.py` and `tests/test_vision_flex.py` (on the CPU through a
+reference or a dense stand-in, and against the real kernel where a GPU is present).
 
 ## Use
 
@@ -107,7 +125,8 @@ Inside this repository, the tokenizer is in a subfolder: `AutoTokenizer.from_pre
 
 * **`logits` are log-probabilities.** The adaptive softmax normalises over the whole vocabulary, so without
   `labels` the model returns `log_softmax` output (in token-id order), not raw logits. Pass `labels` to get
-  the loss; the logits are then not materialised (`logits=None`).
+  the loss; the logits are then not materialised (`logits=None`). `loss_reduction="sequence"` returns each row's
+  summed NLL (`[batch]`, with gradients) instead of the mean, for preference training.
 * **The cache is a `BudgieCache`.** Each layer keeps only the keys a later query can still see (window ×
   dilation tokens, everything for global layers, nothing for layers that read another layer's K/V), plus the
   convolution states. `generate()` creates one for you.
@@ -158,8 +177,10 @@ layers) for large images, so a full screenshot costs ~30× less tower attention 
 replaces the patch embedding, and Q, K/V and the FFN of every tower layer read a 3 × 3 depthwise conv (the text
 model's convs, made 2-D), which helps a tower trained from scratch learn locality. As in Qwen3-VL / Qwen3.5, one token covers
 32 × 32 px and each image keeps its aspect ratio, between `min_image_tokens` and `max_image_tokens` tokens (64 and
-4,096; per call with `proc(..., max_image_tokens=...)`). A 1920 × 1080 screenshot stays at full resolution
-(34 rows × 60 = 2,040 tokens). In the text an image is `<|image_start|>`, then each row of `<|image|>` tokens followed
+8,192 since 2026-11-13, 4,096 before; per call with `proc(..., max_image_tokens=...)`). A 1920 × 1080 screenshot stays
+at full resolution (34 rows × 60 = 2,040 tokens), and so does a 3840 × 2160 one (68 × 120 = 8,160). For images larger
+than the tower was trained on, the tower's `rope_extension` (YaRN or linear, as the text model's) stretches the 2-D
+rotary positions of its global layers. In the text an image is `<|image_start|>`, then each row of `<|image|>` tokens followed
 by `<|image_row|>`, then `<|image_end|>`; the row tokens tell the model the grid's width. The `<|image|>` embeddings
 are replaced with the projected image features, and nothing in the span is ever predicted.
 
@@ -208,7 +229,8 @@ pretrained encoder would before it is useful.
   blocks that the previous 16 queries rated highest token by token, and the last 128 tokens, in one softmax. At 1M
   tokens that is ~10k keys per query instead of ~512k, and total attention cost drops to about 0.6× (0.7× at 256k);
   these layers read the dense layer's K/V before them, so the KV cache does not change. The other four global layers
-  stay dense for exact lookups. Models with these layers decode on the eager path (no CUDA-graph decoding).
+  stay dense for exact lookups. Models with these layers decode on the eager path (no CUDA-graph decoding). With the
+  `sparse_flex` kernel, training and eval forwards run them through FlexAttention.
 * **FFN.** A causal convolution, then four matrices `d → 1280 → 1280 → 1280 → d`; SiLU after the first and last hidden
   layer and a centred dSiLU after the middle one.
 * **Embeddings.** A frequency-sorted adaptive embedding (the 16,384 most frequent tokens at width d, about 94% of
@@ -219,8 +241,12 @@ pretrained encoder would before it is useful.
   the block's input and writes a gated term into the residual stream at the `SUM`, just before the layer that follows
   it. Its fixed-size state maps keys to values: writing a value at a key first erases what was stored there (the delta
   rule), and a learned per-token decay and write strength decide what to keep. Decays start at half-lives spread over
-  1k–1M tokens. `lin_rule="retention"` gives the earlier fixed-decay branch, and a `config.json` without `lin_rule`
-  loads as that. A pattern without `SUM` has no branch (no modules, and no `lin_*` keys in `config.json`).
+  1k–1M tokens. `lin_rule="kda"` (Kimi Delta Attention) gives every key channel its own decay instead of one per
+  head: the head's decay plus a low-rank per-channel term (`lin_gate_rank` 64, +0.33 M parameters per block), capped
+  at 1.25 per token and channel. Its per-channel term starts at zero, where KDA is exactly Gated DeltaNet, so a Gated DeltaNet
+  checkpoint converts to KDA without changing its outputs. `lin_rule="retention"` gives the earlier fixed-decay branch,
+  and a `config.json` without `lin_rule` loads as that. A pattern without `SUM` has no branch (no modules, and no
+  `lin_*` keys in `config.json`).
 
 [docs/architecture.md](docs/architecture.md) describes each part and every configuration field.
 
@@ -233,12 +259,21 @@ pytest tests                # CPU only, about 5 minutes
 They cover shapes and log-probabilities, causality, cached decoding against a full forward pass, `generate`,
 configuration validation, `save_pretrained` → `from_pretrained` including loading in a fresh process with
 `trust_remote_code`, the tokenizer, special tokens and chat template, and the Gated DeltaNet recurrence against its
-token-by-token fp64 reference (`tests/test_gated_delta.py`), and the compressed + selected global layers against theirs
-(`tests/test_sparse.py`, including a numerical gradient check and the chunked long-sequence path), and image input
+token-by-token fp64 reference (`tests/test_gated_delta.py`, which also checks the glue around fla's kernel with a
+stand-in for it), and the compressed + selected global layers against theirs
+(`tests/test_sparse.py`, including a numerical gradient check, the chunked long-sequence path and the FlexAttention
+path and its block mask), and image input
 (`tests/test_vision.py`, with a tiny random tower; `tests/test_vision_masked.py` for the masked-patch path: keeping
-every patch changes nothing, kept outputs never depend on dropped pixels, windows hold only their kept patches), and document masking (`tests/test_documents.py`: packed documents give the
+every patch changes nothing, kept outputs never depend on dropped pixels, windows hold only their kept patches;
+`tests/test_vision_kernels.py` for the packed window attention and its window order; `tests/test_vision_flex.py` for
+the tower's FlexAttention path; `tests/test_vision_yarn.py` for the tower's `rope_extension`), and document masking (`tests/test_documents.py`: packed documents give the
 outputs and gradients of each document alone, also in long-context mode). `tests/test_decode.py` checks the
-CUDA-graph decode path against the eager one and is skipped when there is no GPU.
+CUDA-graph decode path against the eager one and is skipped when there is no GPU. Tests that need a GPU or an optional
+package are skipped without them.
+
+The KDA rule and the hand-written branch backward paths (`kda_manual.py`, `gated_delta_manual.py`, `state_scan.py`)
+have no tests in this repository yet; they were checked against fp64 references (the Gated DeltaNet one also with
+`gradcheck`) in a separate development directory (see [docs/architecture.md](docs/architecture.md#computing-the-branch)).
 
 ## Repository layout
 
@@ -249,7 +284,11 @@ CUDA-graph decode path against the eager one and is skipped when there is no GPU
 | `attention.py`, `patterns.py`, `sdpa.py` | attention layer, local / dilated / global patterns, SDPA with sinks |
 | `feedforward.py`, `activations.py`, `convolution.py` | FFN, centred dSiLU, causal convolution |
 | `embeddings.py`, `head.py` | adaptive + n-gram input, adaptive-softmax head |
-| `retention.py` | the linear branch: Gated DeltaNet and fixed-decay retention |
+| `retention.py` | the linear branch: Gated DeltaNet, KDA and fixed-decay retention (references, chunked forms, the fla glue) |
+| `gated_delta_manual.py`, `kda_manual.py` | the branch's chunks as one `autograd.Function` with a hand-written backward (`BUDGIE_BRANCH_MANUAL=1`) |
+| `state_scan.py` | Triton kernel for the chunk-to-chunk state recurrence (`BUDGIE_BRANCH_SCAN=triton`) |
+| `kernels.py`, `sink_fused.py` | optional fused kernels (Liger, xformers, FlashAttention, fla, FlexAttention) and their self-checks; the attention sink's rescaling in Triton |
+| `chunked.py`, `offload.py` | long-context training: layer halves computed in token chunks, checkpoints in pinned host memory |
 | `vision.py`, `processing_budgie.py` | image input: the vision transformer (BudgieViT), pixel shuffle, projector; `BudgieProcessor` |
 | `sparse.py` | compressed + selected global attention (`sparse_global`) |
 | `documents.py` | document masking: packed documents computed as if alone (`document_starts`) |
