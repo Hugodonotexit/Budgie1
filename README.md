@@ -6,9 +6,7 @@ hashed n-gram input embeddings and an adaptive-softmax output head. This reposit
 the tokenizer and the chat template in Hugging Face format.
 
 **This repository is the model framework only**: modelling code, configuration, tokenizer and tests. It has no
-weights, training code or data. Trained models are published on Hugging Face, in the
-**Budgie1.0-1B** collection of [Hugodonotexit](https://huggingface.co/Hugodonotexit). The collection does not
-exist yet; its link will be added here when it does.
+weights, training code or data. The project was discontinued before any model was published (see the status note below).
 
 The default configuration (`BudgieConfig()`) is 8 blocks of 10 layers (80 layers), hidden size 1024, 8 heads of
 128 dims, **0.97 B parameters** (0.83 B with the linear branch off), vocabulary 42,000, positions up to 1M. Image input
@@ -22,7 +20,12 @@ The model is trained by growing it one block at a time, so smaller depths matter
 
 ![Budgie structure: the layer stack, one decoder layer, and the attention patterns](docs/structure.svg)
 
-> Status: the code, tokenizer and tests are working. The layout changed on 2026-11-04 (one global layer per block, a
+> **Discontinued (2026-12-06).** Training stopped at stage 4, step 27,779 (eval NLL 2.194 at step 27,750; LAMBADA
+> 33.8% / perplexity 32.2 at step 27,000), and the checkpoints were deleted: no Budgie 1 weights will be published. The
+> work continues in **Budgie 2** (a KDA-hybrid with a much smaller KV cache), a separate repository. This code stays
+> here as a reference; it is no longer developed.
+>
+> Earlier status: the code, tokenizer and tests are working. The layout changed on 2026-11-04 (one global layer per block, a
 > Gated DeltaNet branch) and again on 2026-11-06 (narrower, 10 layers per block, image input), before the restarted
 > training produced a checkpoint. On 2026-12-05 the branch rule `lin_rule="kda"` (per-channel decay, [below](#architecture-in-short))
 > was added, and the stage-4 training run switched from Gated DeltaNet to it at step 14,500 by a function-preserving
